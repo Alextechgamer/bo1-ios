@@ -1,5 +1,40 @@
 # Validation — platform, native libraries, and diagnostics
 
+## Steam button visibility fix 0.2.1 — November 22, 2026 (Pacific time)
+
+Code revision: `e48c3b5ac6390c28968b84efce6d176145514291`.
+All four jobs passed in the
+[workflow run](https://github.com/Alextechgamer/bo1-ios/actions/runs/45103139125),
+including the 113-check Swift suite and complete iPhone app compilation/link.
+
+The previous Game files button belonged to the Report actions row, which
+Control test hides. In 0.2.1, **Steam / game files** sits in the permanent
+header beside an installed-version/build label. Control-test input is
+suspended/reset while the Steam sheet is retained and becomes eligible again
+only after joined completion and dismissal. The original downloaded 0.2.0
+artifact was verified to contain the Steam client and correct entrypoint;
+the version actually installed on the reporting phone was not observed.
+
+The new [IPA artifact](https://github.com/Alextechgamer/bo1-ios/actions/runs/45103139125/artifacts/14786570910)
+was downloaded and its ZIP SHA256 matched GitHub's record. Its IPA is
+**2,556,239 bytes**, version **0.2.1**, build **3**, with SHA256:
+
+```text
+8e1509a34ab5eb8ceedb36a1d1717aba4747e706047195ea933c703d222b20b5
+```
+
+The downloaded app passed checks for its ARM64 iOS 16 target, normal PIE and
+PAGEZERO, executable permission, unchanged bundle identifier, Files-sharing
+settings, linked Steam bridge, new button/version-label strings, all 17
+notices/provenance files, 38 Steam source hashes and 10 recipe hashes. The
+shared copy is named `BO1-Port-Diagnostics-v0.2.1-Unsigned.ipa`; renaming does
+not alter the verified IPA bytes. Native evidence and retained link inputs
+were also uploaded by the successful workflow.
+
+Source inspection and an SDK build establish the visibility change and its
+compilation. Device rendering, live sign-in and a full game download remain
+unobserved; this update does not claim gameplay availability.
+
 ## Steam-enabled diagnostics 0.2.0 — November 17, 2026 (Pacific time)
 
 Code revision: `d5366834bc8b67852defb99036d5229c19b2e7a7`.
