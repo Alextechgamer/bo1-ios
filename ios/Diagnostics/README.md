@@ -8,7 +8,11 @@ claim that an engine ABI or renderer works. Its bundle identifier is
 
 ## On-device checks
 
-**Game files** opens the BO1 Steam setup screen. It supports password/QR and
+**Steam / game files** in the permanent top header opens the BO1 Steam setup
+screen from either Report or Control test. The header also displays the app
+version and build number. In 0.2.0 this button belonged to the Report actions
+row and disappeared in Control test; 0.2.1 keeps it outside that hidden row.
+It supports password/QR and
 Steam Guard sign-in, owned package selection and downloads into Documents/game.
 The current diagnostics app still does not launch the game after downloading.
 See [Steam downloads](../../docs/STEAM_DOWNLOADS.md) for the install location,
@@ -32,7 +36,8 @@ name, sources, axes, triggers, relative touch motion, and held/pressed/
 released button masks. Its single display link requests up to 120 Hz,
 bounded by the current screen. Reported cadence is display-link cadence,
 not game FPS. The HUD's edit/reset controls use a diagnostics-specific
-preferences suite. Input resets when leaving this mode or deactivating.
+preferences suite. Input resets when leaving this mode or deactivating, and
+stays suspended while the Game Files sheet is open.
 
 **Test audio** is optional and never starts automatically. It sends a
 generated, low-level 440 Hz PCM tone lasting 0.35 seconds through the

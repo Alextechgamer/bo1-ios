@@ -1,6 +1,11 @@
 # Steam sign-in and game-file downloads
 
-The app's **Game files** screen reuses the native Swift Steam authentication,
+Open **Steam / game files** in the diagnostics app's top header. This button
+is visible in both Report and Control test starting in 0.2.1; the version and
+build number appear beside it. In 0.2.0, choose Report to reveal Game files.
+Version 0.1.0 predates the Steam integration.
+
+The **Game Files** screen reuses the native Swift Steam authentication,
 connection and content client from
 [`Alextechgamer/bo2-ios` at `26aad790810596cf1038a5bca42bcf8789ccb54f`](https://github.com/Alextechgamer/bo2-ios/tree/26aad790810596cf1038a5bca42bcf8789ccb54f/ios).
 It does not require a separate PC download service or a Steam Web API key.

@@ -63,6 +63,11 @@ void setTitle(UIButton *button, NSString *title) {
     configuration.title = title;
     button.configuration = configuration;
 }
+NSString *appVersion() {
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+    return [NSString stringWithFormat:@"%@ (build %@)", version ?: @"unknown", build ?: @"unknown"];
+}
 }
 
 @implementation BO1DiagnosticsViewController {
@@ -119,7 +124,36 @@ void setTitle(UIButton *button, NSString *title) {
     title.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleTitle2]
         scaledFontForFont:[UIFont systemFontOfSize:20 weight:UIFontWeightSemibold] maximumPointSize:28];
     title.adjustsFontForContentSizeCategory = YES;
+    title.adjustsFontSizeToFitWidth = YES;
+    title.minimumScaleFactor = 0.8;
     title.accessibilityTraits |= UIAccessibilityTraitHeader;
+    UILabel *version = [UILabel new];
+    version.text = [@"Version " stringByAppendingString:appVersion()];
+    version.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption2]
+        scaledFontForFont:[UIFont systemFontOfSize:11] maximumPointSize:14];
+    version.textColor = UIColor.secondaryLabelColor;
+    version.adjustsFontForContentSizeCategory = YES;
+    version.accessibilityIdentifier = @"bo1-diagnostics-version";
+    UIStackView *titleGroup = [[UIStackView alloc] initWithArrangedSubviews:@[title, version]];
+    titleGroup.axis = UILayoutConstraintAxisVertical;
+    titleGroup.spacing = 1;
+    [titleGroup setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+        forAxis:UILayoutConstraintAxisHorizontal];
+
+    _filesButton = [self button:@"Steam / game files" action:@selector(openGameFiles)];
+    UIButtonConfiguration *filesConfiguration = [UIButtonConfiguration filledButtonConfiguration];
+    filesConfiguration.title = @"Steam / game files";
+    filesConfiguration.buttonSize = UIButtonConfigurationSizeSmall;
+    filesConfiguration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    _filesButton.configuration = filesConfiguration;
+    _filesButton.accessibilityIdentifier = @"bo1-steam-game-files";
+    _filesButton.accessibilityHint = @"Sign in to Steam and download your Black Ops game files.";
+    [_filesButton setContentCompressionResistancePriority:UILayoutPriorityRequired
+        forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *titleRow = [[UIStackView alloc] initWithArrangedSubviews:@[titleGroup, _filesButton]];
+    titleRow.alignment = UIStackViewAlignmentCenter;
+    titleRow.spacing = 10;
+
     UILabel *scope = [UILabel new];
     scope.text = @"Download game files and test platform components. Game engine unavailable.";
     scope.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote]
@@ -136,12 +170,9 @@ void setTitle(UIButton *button, NSString *title) {
     _runButton = [self button:@"Run checks" action:@selector(runChecks)];
     _audioButton = [self button:@"Test audio" action:@selector(testAudio)];
     _shareButton = [self button:@"Share report" action:@selector(shareReport)];
-    _filesButton = [self button:@"Game files" action:@selector(openGameFiles)];
-    _filesButton.accessibilityIdentifier = @"bo1-steam-game-files";
-    _filesButton.accessibilityHint = @"Sign in to Steam and download your Black Ops game files.";
     _audioButton.accessibilityHint = @"Plays a brief, low-volume tone through the native audio mixer.";
     _shareButton.accessibilityHint = @"Opens the system share sheet. Nothing is shared automatically.";
-    _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_filesButton, _runButton, _audioButton, _shareButton]];
+    _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_runButton, _audioButton, _shareButton]];
     _actions.spacing = 8;
     _actions.distribution = UIStackViewDistributionFillEqually;
 
@@ -157,7 +188,7 @@ void setTitle(UIButton *button, NSString *title) {
         @"Release held controller buttons once after entering this mode.\n"
         @"Input is consumed by diagnostics; no game runs.";
 
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, scope, _mode, _actions, _liveInput]];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, scope, _mode, _actions, _liveInput]];
     header.axis = UILayoutConstraintAxisVertical;
     header.spacing = 6;
     header.translatesAutoresizingMaskIntoConstraints = NO;
@@ -271,7 +302,8 @@ void setTitle(UIButton *button, NSString *title) {
 }
 
 - (void)updateInputState {
-    const BOOL testing = _active && _visible && _mode.selectedSegmentIndex == 1 && !_probeRunning;
+    const BOOL testing = _active && _visible && _mode.selectedSegmentIndex == 1 && !_probeRunning &&
+        _gameFilesController == nil;
     if (testing && !_displayLink) {
         IOS_SetInputContext(false, false);
         [_input setSuspended:NO];
@@ -360,7 +392,7 @@ void setTitle(UIButton *button, NSString *title) {
 #endif
     UIScreen *screen = self.view.window.screen ?: UIScreen.mainScreen;
     NSMutableString *report = [NSMutableString stringWithFormat:
-        @"BO1 PORT DIAGNOSTICS\nGame engine: UNAVAILABLE. No gameplay or game assets are loaded.\n\n"
+        @"BO1 PORT DIAGNOSTICS\nApp version: %@\nGame engine: UNAVAILABLE. No gameplay or game assets are loaded.\n\n"
         @"EXECUTION CONTEXT\n%@\nHardware: %@\nOS: %@ %@\nPointer bytes: %lu\nPhysical memory: %.0f MiB\n"
         @"Screen maximum: %ld Hz; this is not a game performance measurement.\n"
         @"Source revision: %s\nBuild UTC: %s\nLast checks: %@\n\n%@\n\n"
@@ -372,7 +404,7 @@ void setTitle(UIButton *button, NSString *title) {
         @"AUDIO OUTPUT TEST\n%@\n\n"
         @"This report does not prove engine ABI compatibility, game rendering, or xWMA playback.\n"
         @"Share report opens the system share sheet only when you tap it.\n",
-        execution, model, UIDevice.currentDevice.systemName, UIDevice.currentDevice.systemVersion,
+        appVersion(), execution, model, UIDevice.currentDevice.systemName, UIDevice.currentDevice.systemVersion,
         static_cast<unsigned long>(sizeof(void *)), NSProcessInfo.processInfo.physicalMemory / 1048576.0,
         static_cast<long>(screen.maximumFramesPerSecond), BO1_DIAGNOSTICS_SOURCE_REVISION, BO1_DIAGNOSTICS_BUILD_UTC,
         _lastRunDate ?: @"not run", _probeReport, static_cast<unsigned long long>(_controlSessions),
@@ -491,7 +523,7 @@ void setTitle(UIButton *button, NSString *title) {
 }
 
 - (void)openGameFiles {
-    if (!_active || _probeRunning || self.presentedViewController) return;
+    if (!_active || _probeRunning || _gameFilesController || self.presentedViewController) return;
     [self stopAudio:@"Stopped before opening game files."];
     NSError *error = nil;
     NSURL *documents = [NSFileManager.defaultManager URLForDirectory:NSDocumentDirectory
@@ -515,12 +547,15 @@ void setTitle(UIButton *button, NSString *title) {
                 if (owner.presentedViewController == owner->_gameFilesController) {
                     [owner dismissViewControllerAnimated:YES completion:^{
                         owner->_gameFilesController = nil;
+                        [owner updateInputState];
                     }];
                 } else {
                     owner->_gameFilesController = nil;
+                    [owner updateInputState];
                 }
             });
         }];
+    [self updateInputState];
     _gameFilesController.modalPresentationStyle = UIModalPresentationPageSheet;
     _gameFilesController.modalInPresentation = YES;
     [self presentViewController:_gameFilesController animated:YES completion:nil];

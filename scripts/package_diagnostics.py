@@ -196,6 +196,7 @@ def main():
     manifest = {
         "artifact": output.name, "sha256": digest, "bytes": output.stat().st_size,
         "bundle_identifier": info["CFBundleIdentifier"], "display_name": info.get("CFBundleDisplayName"),
+        "app_version": info.get("CFBundleShortVersionString"),
         "bundle_version": info.get("CFBundleVersion"), "minimum_ios": info.get("MinimumOSVersion"),
         "target": "arm64-apple-ios", "code_signing": "no-distribution-signature-or-provisioning-profile",
         "game_engine_included": False, "device_execution_verified": False,

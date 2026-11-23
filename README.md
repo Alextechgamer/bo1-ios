@@ -34,7 +34,7 @@ The `Verify iOS platform source` workflow uploads `BO1-Port-Diagnostics-Unsigned
 
 The IPA includes the pinned dependencies' notices and build provenance. The same run retains native objects, static libraries and link metadata in `BO1-Diagnostics-Link-Inputs`; these are build inputs, not a separately verified relinking tool.
 
-Use **Game files** to sign in to Steam and download your owned BO1 content. Use **Run checks** to collect memory and Vulkan evidence, **Control test** to test the HUD/controller, and **Test audio** for the generated test tone. **Share report** exports results only when tapped. Installation and execution on an actual iPhone are separate from CI's successful app build.
+Use **Steam / game files** in the top header to sign in to Steam and download your owned BO1 content. The button stays visible in both modes, and the header shows the installed version/build. Use **Run checks** to collect memory and Vulkan evidence, **Control test** to test the HUD/controller, and **Test audio** for the generated test tone. **Share report** exports results only when tapped. Installation and execution on an actual iPhone are separate from CI's successful app build.
 
 This app uses its own entrypoint. It does not supply a fake `BO1IOSCreateHostServices` implementation or pretend to launch `Sys_Main`. The actual upstream engine enters its file-local `EngineMain`; that boundary still needs the compatible engine address model and synchronized lifecycle.
 
