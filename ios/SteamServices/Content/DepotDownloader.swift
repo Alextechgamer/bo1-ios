@@ -65,6 +65,7 @@ final class DepotDownloader {
     private let attemptsPerChunk = 5
     private let hostPoolSize = 6
 
+    private nonisolated static let redirectDelegate = ContentRedirectDelegate()
     private nonisolated static let http: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -72,7 +73,7 @@ final class DepotDownloader {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
     }()
 
     /// Replaces the content server directory (host tests only): the servers
@@ -518,6 +519,9 @@ final class DepotDownloader {
         try Task.checkCancellation()
         let (data, response) = try await http.data(from: url)
         try Task.checkCancellation()
+        guard let finalURL = response.url, allowsContentURLTransition(from: url, to: finalURL) else {
+            throw SteamError.chunkDownloadFailed("Content server redirected to an unapproved origin.")
+        }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
             throw SteamError.chunkDownloadFailed("Content server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).")
         }
@@ -724,6 +728,9 @@ final class DepotDownloader {
                 throw SteamError.chunkDownloadFailed("Bad content directory URL")
             }
             let (data, response) = try await Self.http.data(from: url)
+            guard let finalURL = response.url, Self.allowsContentURLTransition(from: url, to: finalURL) else {
+                throw SteamError.chunkDownloadFailed("Content directory redirected to an unapproved origin")
+            }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw SteamError.chunkDownloadFailed("Content directory HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             }
@@ -738,14 +745,17 @@ final class DepotDownloader {
             // and servers restricted to other apps are skipped.
             var skippedHTTP = 0, skippedOther = 0
             for server in servers {
-                let host = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
-                guard Self.usableContentHost(host) else { skippedOther += 1; continue }
+                let offeredHost = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
+                guard let host = Self.validatedContentHost(offeredHost) else { skippedOther += 1; continue }
                 switch Self.serverEligibility(server, appID: appID) {
                 case .usable: break
                 case .noHTTPS: skippedHTTP += 1; continue
                 case .other: skippedOther += 1; continue
                 }
-                let entry = "https://\(host)"
+                var components = URLComponents()
+                components.scheme = "https"
+                components.host = host
+                guard let entry = components.string else { skippedOther += 1; continue }
                 if !hosts.contains(entry) { hosts.append(entry) }
             }
             SteamLog.event("[steam-cdn] offered=\(servers.count) usable=\(hosts.count) skipped-no-https=\(skippedHTTP) skipped-other=\(skippedOther)")
@@ -760,10 +770,62 @@ final class DepotDownloader {
     }
 
     nonisolated static func usableContentHost(_ host: String) -> Bool {
-        guard host.contains("."), !host.contains(" "), !host.contains("/"), !host.contains("*"),
-              !host.contains("lancache"), !host.contains(":") else { return false }
-        return host.hasSuffix(".steamcontent.com") || host.hasSuffix(".akamaized.net") ||
-            host.hasSuffix(".steampipe.steamcontent.com") || host.hasSuffix(".steamstatic.com")
+        validatedContentHost(host) != nil
+    }
+
+    /// Accepts only a bare DNS name and returns its canonical spelling. URL
+    /// grammar is parsed before the CDN suffix allowlist is applied, so a
+    /// trusted suffix cannot be hidden in userinfo, a path, query or fragment.
+    nonisolated static func validatedContentHost(_ value: String) -> String? {
+        guard !value.isEmpty, value.utf8.count <= 253,
+              value.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E }),
+              !value.contains("%"),
+              let components = URLComponents(string: "https://\(value)"),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil, components.port == nil,
+              components.path.isEmpty, components.query == nil, components.fragment == nil,
+              let parsedHost = components.host else { return nil }
+
+        let canonical = value.lowercased()
+        guard parsedHost.lowercased() == canonical, !canonical.contains("lancache") else { return nil }
+        let labels = canonical.utf8.split(separator: 0x2E, omittingEmptySubsequences: false)
+        guard labels.count >= 2, labels.allSatisfy({ label in
+            guard !label.isEmpty, label.count <= 63, label.first != 0x2D, label.last != 0x2D else { return false }
+            return label.allSatisfy { byte in
+                (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39) || byte == 0x2D
+            }
+        }) else { return nil }
+
+        let allowedSuffixes = ["steamcontent.com", "akamaized.net", "steamstatic.com"]
+        guard allowedSuffixes.contains(where: { canonical.hasSuffix(".\($0)") }) else { return nil }
+        return canonical
+    }
+
+    /// Production content requests may move only between approved HTTPS CDN
+    /// origins. The injected host-test provider keeps same-origin redirects.
+    nonisolated static func allowsContentURLTransition(from original: URL, to destination: URL) -> Bool {
+        guard destination.user == nil, destination.password == nil else { return false }
+        if approvedContentURL(original) {
+            return approvedContentURL(destination)
+        }
+        guard let originalOrigin = origin(of: original), let destinationOrigin = origin(of: destination) else {
+            return false
+        }
+        return originalOrigin.scheme == destinationOrigin.scheme &&
+            originalOrigin.host == destinationOrigin.host && originalOrigin.port == destinationOrigin.port
+    }
+
+    private nonisolated static func approvedContentURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host else { return false }
+        return validatedContentHost(host) != nil
+    }
+
+    private nonisolated static func origin(of url: URL) -> (scheme: String, host: String, port: Int)? {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+              scheme == "https" || scheme == "http" else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return (scheme, host, port)
     }
 
     /// Unified-service GetCDNAuthToken → "?auth=…" query fragment for this
@@ -801,6 +863,20 @@ final class DepotDownloader {
             cdnAuthTokens[cacheKey] = ""
             return ""
         }
+    }
+}
+
+private final class ContentRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let original = task.originalRequest?.url, let destination = request.url,
+              DepotDownloader.allowsContentURLTransition(from: original, to: destination) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 

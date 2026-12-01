@@ -514,6 +514,33 @@ private func storageTests(_ checks: Checks) async throws {
 }
 
 @MainActor private func contentTests(_ checks: Checks) async throws {
+    try checks.check(DepotDownloader.validatedContentHost("cache1-lax1.steamcontent.com") == "cache1-lax1.steamcontent.com" &&
+                     DepotDownloader.validatedContentHost("STEAMPIPE.AKAMAIZED.NET") == "steampipe.akamaized.net" &&
+                     DepotDownloader.validatedContentHost("cdn.steamstatic.com") == "cdn.steamstatic.com",
+                     "canonical Steam CDN hostnames remain usable")
+    let unsafeHosts = [
+        "attacker.example?x=.steamcontent.com", "attacker.example#x=.steamcontent.com",
+        "attacker.example@cache.steamcontent.com", "cache.steamcontent.com/path",
+        "cache.steamcontent.com:443", "cache%2Esteamcontent.com", "cache.steamcontent.com\t",
+        "cache.steamcontent.com\n", "cache..steamcontent.com", "caché.steamcontent.com"
+    ]
+    try checks.check(unsafeHosts.allSatisfy { DepotDownloader.validatedContentHost($0) == nil },
+                     "URL delimiters, escapes, controls and ambiguous DNS names are rejected")
+    let approvedContent = URL(string: "https://cache1-lax1.steamcontent.com/depot/1")!
+    let approvedRedirect = URL(string: "https://steampipe.akamaized.net/depot/1")!
+    let attackerRedirect = URL(string: "https://attacker.example/depot/1")!
+    try checks.check(DepotDownloader.allowsContentURLTransition(from: approvedContent, to: approvedRedirect) &&
+                     !DepotDownloader.allowsContentURLTransition(from: approvedContent, to: attackerRedirect) &&
+                     !DepotDownloader.allowsContentURLTransition(from: approvedContent,
+                                                                  to: URL(string: "http://cache1-lax1.steamcontent.com/depot/1")!),
+                     "content redirects stay on approved HTTPS CDN origins")
+    let fixtureOrigin = URL(string: "http://127.0.0.1:8080/depot/1")!
+    try checks.check(DepotDownloader.allowsContentURLTransition(from: fixtureOrigin,
+                                                                to: URL(string: "http://127.0.0.1:8080/chunk/1")!) &&
+                     !DepotDownloader.allowsContentURLTransition(from: fixtureOrigin,
+                                                                 to: URL(string: "http://127.0.0.1:8081/chunk/1")!),
+                     "host-test URLs retain same-origin redirects without permitting origin changes")
+
     let fm = FileManager.default
     let fixture = try InstallFixture()
     let staging = fixture.work.appendingPathComponent("download")
