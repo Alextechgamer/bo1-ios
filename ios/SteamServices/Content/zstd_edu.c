@@ -49,7 +49,7 @@
 /// zstd_safe_decompress arms the jump buffer, errors longjmp back to it
 /// instead of exiting the process.
 #include <setjmp.h>
-static jmp_buf *g_zstd_err_jmp;
+static _Thread_local jmp_buf *g_zstd_err_jmp;
 #define ERROR(s)                                                               \
     do {                                                                       \
         if (g_zstd_err_jmp) { longjmp(*g_zstd_err_jmp, 1); }                    \
@@ -63,6 +63,97 @@ static jmp_buf *g_zstd_err_jmp;
 #define CORRUPTION() ERROR("Corruption detected while decompressing")
 #define BAD_ALLOC() ERROR("Memory allocation error")
 #define IMPOSSIBLE() ERROR("An impossibility has occurred")
+
+// The safe entry point returns no heap-owned objects. Track all allocations it
+// makes so a corrupt-input longjmp can release them, and cap the educational
+// decoder's working memory independently of its caller-provided output buffer.
+// Format limits keep one literals buffer at 128 KiB, one sequence buffer below
+// 1.2 MiB, and each HUF/FSE table at 128 KiB, so 8 MiB leaves room for every
+// simultaneously live table while remaining a firm malformed-input cap.
+#define ZSTD_SAFE_MEMORY_LIMIT ((size_t)8 * 1024 * 1024)
+#define ZSTD_SAFE_ALLOCATION_SLOTS 64
+
+typedef struct {
+    void *pointer;
+    size_t size;
+} zstd_safe_allocation_t;
+
+typedef struct {
+    zstd_safe_allocation_t allocations[ZSTD_SAFE_ALLOCATION_SLOTS];
+    size_t allocated_bytes;
+    int active;
+} zstd_safe_allocator_t;
+
+static _Thread_local zstd_safe_allocator_t g_zstd_safe_allocator;
+
+static void *zstd_safe_malloc(size_t size) {
+    if (!g_zstd_safe_allocator.active) {
+        return malloc(size);
+    }
+    if (size > ZSTD_SAFE_MEMORY_LIMIT - g_zstd_safe_allocator.allocated_bytes) {
+        return NULL;
+    }
+
+    size_t slot = ZSTD_SAFE_ALLOCATION_SLOTS;
+    for (size_t i = 0; i < ZSTD_SAFE_ALLOCATION_SLOTS; i++) {
+        if (!g_zstd_safe_allocator.allocations[i].pointer) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == ZSTD_SAFE_ALLOCATION_SLOTS) {
+        return NULL;
+    }
+
+    void *pointer = malloc(size);
+    if (pointer) {
+        g_zstd_safe_allocator.allocations[slot].pointer = pointer;
+        g_zstd_safe_allocator.allocations[slot].size = size;
+        g_zstd_safe_allocator.allocated_bytes += size;
+    }
+    return pointer;
+}
+
+static void *zstd_safe_calloc(size_t count, size_t size) {
+    if (count != 0 && size > SIZE_MAX / count) {
+        return NULL;
+    }
+    const size_t total = count * size;
+    void *pointer = zstd_safe_malloc(total);
+    if (pointer) {
+        memset(pointer, 0, total);
+    }
+    return pointer;
+}
+
+static void zstd_safe_free(void *pointer) {
+    if (!pointer) {
+        return;
+    }
+    if (g_zstd_safe_allocator.active) {
+        for (size_t i = 0; i < ZSTD_SAFE_ALLOCATION_SLOTS; i++) {
+            if (g_zstd_safe_allocator.allocations[i].pointer == pointer) {
+                g_zstd_safe_allocator.allocated_bytes -=
+                    g_zstd_safe_allocator.allocations[i].size;
+                g_zstd_safe_allocator.allocations[i].pointer = NULL;
+                g_zstd_safe_allocator.allocations[i].size = 0;
+                break;
+            }
+        }
+    }
+    free(pointer);
+}
+
+static void zstd_safe_release_allocations(void) {
+    for (size_t i = 0; i < ZSTD_SAFE_ALLOCATION_SLOTS; i++) {
+        free(g_zstd_safe_allocator.allocations[i].pointer);
+    }
+    memset(&g_zstd_safe_allocator, 0, sizeof(g_zstd_safe_allocator));
+}
+
+#define malloc(size) zstd_safe_malloc(size)
+#define calloc(count, size) zstd_safe_calloc(count, size)
+#define free(pointer) zstd_safe_free(pointer)
 
 typedef uint8_t  u8;
 typedef uint16_t u16;
@@ -2331,25 +2422,29 @@ static void FSE_free_dtable(FSE_dtable *const dtable) {
 
 /// Error-safe wrapper: returns decompressed size or (size_t)-1 instead of
 /// exiting the process on corrupt input.
-/// The jump target is one process-wide pointer, and depot chunks are
-/// decoded on several threads at once. An error in one decode must never
-/// longjmp into another thread's frame, so decodes through this wrapper are
-/// serialized. Allocations made before an error are not reclaimed; errors only
-/// occur for corrupt input, which the caller then rejects.
+/// Depot chunks are decoded on several threads at once. The jump target and
+/// allocation tracker are thread-local, and decodes through this wrapper are
+/// also serialized to enforce one aggregate native-memory budget. Per-decode
+/// allocations are tracked so malformed input cannot retain memory when
+/// control returns through longjmp.
 #include <pthread.h>
 static pthread_mutex_t g_zstd_safe_lock = PTHREAD_MUTEX_INITIALIZER;
 size_t zstd_safe_decompress(void *dst, size_t dst_len,
                             const void *src, size_t src_len) {
     pthread_mutex_lock(&g_zstd_safe_lock);
+    memset(&g_zstd_safe_allocator, 0, sizeof(g_zstd_safe_allocator));
+    g_zstd_safe_allocator.active = 1;
     jmp_buf jb;
     g_zstd_err_jmp = &jb;
     if (setjmp(jb) != 0) {
         g_zstd_err_jmp = NULL;
+        zstd_safe_release_allocations();
         pthread_mutex_unlock(&g_zstd_safe_lock);
         return (size_t)-1;
     }
     size_t r = ZSTD_decompress(dst, dst_len, src, src_len);
     g_zstd_err_jmp = NULL;
+    zstd_safe_release_allocations();
     pthread_mutex_unlock(&g_zstd_safe_lock);
     return r;
 }

@@ -6,8 +6,20 @@
 // author's permission (see docs/STEAM_SIGNIN.md, "Provenance").
 
 #include "lzma_shim.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Steam chunks are at most 1 MiB, while ContentDecryptor allows 64 MiB to
+// accommodate manifests and reject hostile size fields. Keep every part of a
+// VZip decode within that same content boundary. The decoder allowance adds
+// headroom for liblzma's state in addition to the largest accepted dictionary.
+#define LZMA_SHIM_MAX_BYTES ((size_t)64 * 1024 * 1024)
+#define LZMA_SHIM_MEMORY_LIMIT ((uint64_t)80 * 1024 * 1024)
+
+// Depot chunks are processed concurrently. Serializing this decoder makes the
+// limits above an aggregate process bound instead of a per-worker multiplier.
+static pthread_mutex_t g_lzma_decode_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Minimal liblzma ABI declarations (SDK ships liblzma.tbd without headers).
 // VZip's raw LZMA1 stream has no end-of-payload marker, so a raw decode can't
@@ -36,12 +48,32 @@ int lzma_shim_decode(const uint8_t *props, size_t props_size,
                      const uint8_t *in, size_t in_size,
                      uint8_t *out, size_t out_size,
                      size_t *out_produced) {
-    if (props_size != 5) return 9; // LZMA_OPTIONS_ERROR
+    if (out_produced) *out_produced = 0;
+    if (!props || !in || !out || props_size != 5 || out_size == 0 ||
+        out_size > LZMA_SHIM_MAX_BYTES || in_size > LZMA_SHIM_MAX_BYTES) {
+        return 8; // LZMA_OPTIONS_ERROR
+    }
+
+    // The dictionary size is attacker-controlled in bytes 1...4. Reject it
+    // explicitly before liblzma can allocate from the property block.
+    const uint32_t dictionary_size =
+        (uint32_t)props[1] |
+        ((uint32_t)props[2] << 8) |
+        ((uint32_t)props[3] << 16) |
+        ((uint32_t)props[4] << 24);
+    if (dictionary_size > LZMA_SHIM_MAX_BYTES) {
+        return 6; // LZMA_MEMLIMIT_ERROR
+    }
+
+    pthread_mutex_lock(&g_lzma_decode_lock);
 
     // Synthesize .lzma alone stream: props(5) + uncompressed size (8 LE) + data
     size_t buf_size = 13 + in_size;
     uint8_t *buf = malloc(buf_size);
-    if (!buf) return 5; // LZMA_MEM_ERROR
+    if (!buf) {
+        pthread_mutex_unlock(&g_lzma_decode_lock);
+        return 5; // LZMA_MEM_ERROR
+    }
     memcpy(buf, props, 5);
     uint64_t sz = out_size;
     for (int i = 0; i < 8; i++) buf[5 + i] = (uint8_t)(sz >> (8 * i));
@@ -49,7 +81,7 @@ int lzma_shim_decode(const uint8_t *props, size_t props_size,
 
     lzma_stream_shim strm;
     memset(&strm, 0, sizeof(strm));
-    int ret = lzma_alone_decoder(&strm, UINT64_MAX);
+    int ret = lzma_alone_decoder(&strm, LZMA_SHIM_MEMORY_LIMIT);
     if (ret == 0) {
         strm.next_in = buf;
         strm.avail_in = buf_size;
@@ -67,5 +99,6 @@ int lzma_shim_decode(const uint8_t *props, size_t props_size,
         lzma_end(&strm);
     }
     free(buf);
+    pthread_mutex_unlock(&g_lzma_decode_lock);
     return ret;
 }

@@ -183,8 +183,11 @@ struct ProtobufDecoder {
         return Int(length)
     }
 
-    mutating func readBytes() throws -> Data {
+    mutating func readBytes(maxLength: Int? = nil) throws -> Data {
         let length = try readLength()
+        if let maxLength, length > maxLength {
+            throw SteamError.protobufError("Byte field exceeds size limit")
+        }
         guard offset + length <= data.count else {
             throw SteamError.protobufError("Unexpected end of data reading bytes")
         }
@@ -193,8 +196,8 @@ struct ProtobufDecoder {
         return Data(bytes)
     }
 
-    mutating func readString() throws -> String {
-        let bytes = try readBytes()
+    mutating func readString(maxLength: Int? = nil) throws -> String {
+        let bytes = try readBytes(maxLength: maxLength)
         guard let str = String(data: bytes, encoding: .utf8) else {
             throw SteamError.protobufError("Invalid UTF-8 string")
         }

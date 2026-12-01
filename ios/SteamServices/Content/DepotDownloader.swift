@@ -36,6 +36,191 @@ struct SteamInstallResult: Sendable {
     let relativeFiles: [String]
 }
 
+/// Streams content responses into a bounded buffer. URLSession delivers each
+/// callback-sized piece before it is appended, so an origin cannot make the
+/// process materialize an entire oversized response first.
+private final class BoundedContentLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct Transfer {
+        let originalURL: URL
+        let maximumBytes: Int
+        let continuation: CheckedContinuation<Data, Error>
+        var data = Data()
+        var acceptedResponse = false
+        var redirects = 0
+        var cancelledByCaller = false
+    }
+
+    private static let maximumRedirects = 5
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+    private var session: URLSession!
+
+    override init() {
+        super.init()
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        config.httpMaximumConnectionsPerHost = 8
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    func download(_ url: URL, maximumBytes: Int) async throws -> Data {
+        guard maximumBytes > 0 else {
+            throw SteamError.chunkDownloadFailed("Invalid content response limit.")
+        }
+        try Task.checkCancellation()
+        let task = session.dataTask(with: url)
+        let result: Data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                guard !Task.isCancelled else {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                transfers[task.taskIdentifier] = Transfer(
+                    originalURL: url,
+                    maximumBytes: maximumBytes,
+                    continuation: continuation
+                )
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel(task)
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func cancel(_ task: URLSessionTask) {
+        lock.lock()
+        if var transfer = transfers[task.taskIdentifier] {
+            transfer.cancelledByCaller = true
+            transfers[task.taskIdentifier] = transfer
+        }
+        lock.unlock()
+        task.cancel()
+    }
+
+    private static func sameOrigin(_ candidate: URL?, as original: URL) -> Bool {
+        guard let candidate,
+              candidate.user == nil, candidate.password == nil,
+              let candidateScheme = candidate.scheme?.lowercased(),
+              let originalScheme = original.scheme?.lowercased(),
+              let candidateHost = candidate.host?.lowercased(),
+              let originalHost = original.host?.lowercased(),
+              candidateScheme == originalScheme, candidateHost == originalHost else { return false }
+
+        func port(_ url: URL, scheme: String) -> Int? {
+            if let explicit = url.port { return explicit }
+            if scheme == "https" { return 443 }
+            if scheme == "http" { return 80 }
+            return nil
+        }
+        return port(candidate, scheme: candidateScheme) == port(original, scheme: originalScheme)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        lock.lock()
+        guard var transfer = transfers[task.taskIdentifier],
+              transfer.redirects < Self.maximumRedirects,
+              Self.sameOrigin(request.url, as: transfer.originalURL) else {
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        transfer.redirects += 1
+        transfers[task.taskIdentifier] = transfer
+        lock.unlock()
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        var continuation: CheckedContinuation<Data, Error>?
+        var failure: Error?
+
+        lock.lock()
+        if var transfer = transfers[dataTask.taskIdentifier] {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if !(200...299).contains(status) {
+                failure = SteamError.chunkDownloadFailed("Content server returned HTTP \(status).")
+            } else if !Self.sameOrigin(response.url, as: transfer.originalURL) {
+                failure = SteamError.chunkDownloadFailed("Content server redirected to an unapproved origin.")
+            } else if response.expectedContentLength > Int64(transfer.maximumBytes) {
+                failure = SteamError.chunkDownloadFailed("Content response exceeds the supported size.")
+            }
+
+            if let failure {
+                continuation = transfer.continuation
+                transfers.removeValue(forKey: dataTask.taskIdentifier)
+            } else {
+                if response.expectedContentLength > 0 {
+                    transfer.data.reserveCapacity(Int(response.expectedContentLength))
+                }
+                transfer.acceptedResponse = true
+                transfers[dataTask.taskIdentifier] = transfer
+            }
+        }
+        lock.unlock()
+
+        if let continuation, let failure {
+            completionHandler(.cancel)
+            dataTask.cancel()
+            continuation.resume(throwing: failure)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var continuation: CheckedContinuation<Data, Error>?
+
+        lock.lock()
+        if var transfer = transfers[dataTask.taskIdentifier] {
+            if !transfer.acceptedResponse || data.count > transfer.maximumBytes - transfer.data.count {
+                continuation = transfer.continuation
+                transfers.removeValue(forKey: dataTask.taskIdentifier)
+            } else {
+                transfer.data.append(data)
+                transfers[dataTask.taskIdentifier] = transfer
+            }
+        }
+        lock.unlock()
+
+        if let continuation {
+            dataTask.cancel()
+            continuation.resume(throwing: SteamError.chunkDownloadFailed("Content response exceeds the supported size."))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard let transfer = transfers.removeValue(forKey: task.taskIdentifier) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        if transfer.cancelledByCaller {
+            transfer.continuation.resume(throwing: CancellationError())
+        } else if let error {
+            transfer.continuation.resume(throwing: error)
+        } else if !transfer.acceptedResponse {
+            transfer.continuation.resume(throwing: SteamError.chunkDownloadFailed("Content server returned no response."))
+        } else {
+            transfer.continuation.resume(returning: transfer.data)
+        }
+    }
+}
+
 /// Orchestrates downloading an owned application's Windows depots from the
 /// Steam content network into the app's game folder.
 ///
@@ -65,6 +250,10 @@ final class DepotDownloader {
     private let attemptsPerChunk = 5
     private let hostPoolSize = 6
 
+    private nonisolated static let redirectDelegate = ContentRedirectDelegate()
+    private nonisolated static let maximumManifestBytes = ContentDecryptor.maximumChunkBytes * 4
+    private nonisolated static let contentLoader = BoundedContentLoader()
+
     private nonisolated static let http: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -72,7 +261,7 @@ final class DepotDownloader {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
     }()
 
     /// Replaces the content server directory (host tests only): the servers
@@ -207,32 +396,42 @@ final class DepotDownloader {
             let paths = prepared.paths[index]
             let existing = prepared.existing[index]
             let maximum = maxConcurrentChunks, attempts = attemptsPerChunk
-            try await withThrowingTaskGroup(of: (UInt64, UInt64).self) { group in
+            try await withThrowingTaskGroup(of: (UInt64, UInt64, Int).self) { group in
                 var next = 0
-                func enqueue() {
-                    guard next < work.count else { return }
-                    let item = work[next]; next += 1
+                var inFlight = 0
+                var reservedChunkBytes = 0
+                func enqueue() -> Bool {
+                    guard next < work.count, inFlight < maximum else { return false }
+                    let item = work[next]
                     let chunk = plan.manifest.files[item.file].chunks[item.chunk]
+                    let reservation = Self.chunkWorkingSetLimit(chunk)
+                    guard reservation <= Self.maximumChunkWorkingSetBytes - reservedChunkBytes else { return false }
+                    next += 1
+                    inFlight += 1
+                    reservedChunkBytes += reservation
                     let path = paths[item.file]
                     let verify = existing[item.file]
                     group.addTask {
                         try Task.checkCancellation()
                         if verify, Self.verifiedChunk(chunk, root: prepared.root, path: path) != nil {
-                            return (item.key, UInt64(chunk.compressedSize))
+                            return (item.key, UInt64(chunk.compressedSize), reservation)
                         }
                         if let reuse = prepared.reuse,
                            let bytes = Self.verifiedChunk(chunk, root: reuse, path: path) {
                             try Task.checkCancellation()
                             try Self.write(bytes, root: prepared.root, to: path, offset: chunk.offset)
-                            return (item.key, UInt64(chunk.compressedSize))
+                            return (item.key, UInt64(chunk.compressedSize), reservation)
                         }
                         try await Self.fetchChunk(chunk, plan: plan, root: prepared.root, path: path,
                                                   attempts: attempts, seed: item.file &+ item.chunk)
-                        return (item.key, UInt64(chunk.compressedSize))
+                        return (item.key, UInt64(chunk.compressedSize), reservation)
                     }
+                    return true
                 }
-                for _ in 0..<min(maximum, work.count) { enqueue() }
-                for try await (key, bytes) in group {
+                while enqueue() {}
+                for try await (key, bytes, reservation) in group {
+                    inFlight -= 1
+                    reservedChunkBytes -= reservation
                     try Task.checkCancellation()
                     try journal.append(key)
                     state.doneBytes += bytes
@@ -243,7 +442,7 @@ final class DepotDownloader {
                         if elapsed > 1 { state.bytesPerSecond = Double(state.doneBytes - resumedBytes) / elapsed }
                         report(state)
                     }
-                    enqueue()
+                    while enqueue() {}
                 }
             }
             try journal.close()
@@ -306,31 +505,34 @@ final class DepotDownloader {
         // A present symlink/non-directory root is never followed by the helper.
         let reuse = existingURL.flatMap { try? SteamContentFileRoot(url: $0) }
         var result = Prepared(root: root, reuse: reuse)
+        var budget = DepotManifest.ResourceBudget()
         var folded: [String: String] = [:]
         var filesByPath: [String: (path: String, file: DepotManifest.FileEntry)] = [:]
-        // Only the exact manifest's journal is consulted. Older journals are
-        // harmless and disappear after a fully completed app install.
+        var plannedPaths: [[String]] = []
+        var totalBytes: UInt64 = 0
+        var totalUncompressed: UInt64 = 0
+        var fileCount = 0
+
+        // Validate and account for every selected manifest before creating or
+        // resizing any staging entry. This pass also applies one resource
+        // budget across all depots, including manifests built by local callers.
         for plan in plans {
             try Task.checkCancellation()
-            let journalURL = journalDir.appendingPathComponent("depot_\(plan.depotID)_\(plan.manifestGID).journal")
-            let done = JournalWriter.load(journalURL)
             var paths: [String] = []
-            var existing: [Bool] = []
-            var pending: [WorkItem] = []
             paths.reserveCapacity(plan.manifest.files.count)
-            for (fileIndex, file) in plan.manifest.files.enumerated() {
+            for file in plan.manifest.files {
                 try Task.checkCancellation()
+                try budget.consume(file)
                 // Windows game files do not require Unix symbolic links.
                 if file.flags & 0x200 != 0 {
-                    paths.append(""); existing.append(false); continue
+                    paths.append(""); continue
                 }
                 guard var relative = SteamInstallFiles.safeRelativePath(file.filename, folded: &folded,
                                                                           isDirectory: file.isDirectory) else {
                     throw SteamFileError.invalid("Steam supplied a path outside the supported game-file layout.")
                 }
                 if file.isDirectory {
-                    try root.makeDirectory(relative)
-                    paths.append(""); existing.append(false); continue
+                    paths.append(relative); continue
                 }
                 try validateFile(file)
                 let foldedPath = relative.lowercased()
@@ -343,17 +545,49 @@ final class DepotDownloader {
                 } else {
                     filesByPath[foldedPath] = (relative, file)
                 }
+                paths.append(relative)
+                fileCount += 1
+                try add(file.size, to: &totalUncompressed)
+                for chunk in file.chunks {
+                    try add(UInt64(chunk.compressedSize), to: &totalBytes)
+                }
+            }
+            plannedPaths.append(paths)
+        }
+
+        result.totalBytes = totalBytes
+        result.totalUncompressed = totalUncompressed
+        result.fileCount = fileCount
+
+        // Only the exact manifest's journal is consulted. Older journals are
+        // harmless and disappear after a fully completed app install.
+        for (planIndex, plan) in plans.enumerated() {
+            try Task.checkCancellation()
+            let journalURL = journalDir.appendingPathComponent("depot_\(plan.depotID)_\(plan.manifestGID).journal")
+            let done = JournalWriter.load(journalURL)
+            var paths: [String] = []
+            var existing: [Bool] = []
+            var pending: [WorkItem] = []
+            paths.reserveCapacity(plan.manifest.files.count)
+            existing.reserveCapacity(plan.manifest.files.count)
+            for (fileIndex, file) in plan.manifest.files.enumerated() {
+                try Task.checkCancellation()
+                if file.flags & 0x200 != 0 {
+                    paths.append(""); existing.append(false); continue
+                }
+                let relative = plannedPaths[planIndex][fileIndex]
+                if file.isDirectory {
+                    try root.makeDirectory(relative)
+                    paths.append(""); existing.append(false); continue
+                }
                 let before = try sizeFile(root: root, path: relative, to: file.size)
                 let hadContent = before.st_size > 0
                 existing.append(hadContent)
                 paths.append(relative)
                 result.relativeFiles.insert(relative)
-                result.fileCount += 1
-                try add(file.size, to: &result.totalUncompressed)
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     try Task.checkCancellation()
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
-                    try add(UInt64(chunk.compressedSize), to: &result.totalBytes)
                     // A journal records completed writes, not their continued
                     // existence. Deletion, truncation or edits must not produce
                     // a false successful resume.
@@ -417,6 +651,23 @@ final class DepotDownloader {
 
     // MARK: - Chunks
 
+    /// AES-CBC payloads contain a 16-byte encrypted IV and always add one to
+    /// sixteen bytes of PKCS7 padding to the manifest's compressed size.
+    private nonisolated static func encryptedChunkLimit(_ compressedSize: UInt32) -> Int {
+        let bytes = Int(compressedSize)
+        return 16 + (bytes / 16 + 1) * 16
+    }
+
+    /// Keep the active encrypted, decrypted and expanded chunk buffers within
+    /// one worst-case validated chunk while retaining eight-way concurrency
+    /// for ordinary Steam chunks.
+    private nonisolated static let maximumChunkWorkingSetBytes =
+        encryptedChunkLimit(UInt32(ContentDecryptor.maximumChunkBytes)) * 2 + ContentDecryptor.maximumChunkBytes
+
+    private nonisolated static func chunkWorkingSetLimit(_ chunk: DepotManifest.ChunkEntry) -> Int {
+        encryptedChunkLimit(chunk.compressedSize) * 2 + Int(chunk.uncompressedSize)
+    }
+
     /// A chunk's ID is the SHA-1 of its uncompressed bytes. When a file
     /// already had content (an update, or a resume without a journal), bytes
     /// that already match are kept instead of downloaded again.
@@ -460,7 +711,7 @@ final class DepotDownloader {
             let host = order[attempt % order.count]
             let url = "\(host)/depot/\(plan.depotID)/chunk/\(chunk.shaHex)\(plan.auth[host] ?? "")"
             do {
-                let encrypted = try await download(url)
+                let encrypted = try await download(url, maximumBytes: encryptedChunkLimit(chunk.compressedSize))
                 try Task.checkCancellation()
                 let data = try ContentDecryptor.processChunk(encryptedData: encrypted, depotKey: plan.key,
                                                              expectedCRC: chunk.crc,
@@ -513,14 +764,11 @@ final class DepotDownloader {
         }
     }
 
-    private nonisolated static func download(_ urlString: String) async throws -> Data {
+    private nonisolated static func download(_ urlString: String, maximumBytes: Int) async throws -> Data {
         guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed("Invalid content URL.") }
         try Task.checkCancellation()
-        let (data, response) = try await http.data(from: url)
+        let data = try await contentLoader.download(url, maximumBytes: maximumBytes)
         try Task.checkCancellation()
-        guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
-            throw SteamError.chunkDownloadFailed("Content server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).")
-        }
         return data
     }
 
@@ -535,7 +783,8 @@ final class DepotDownloader {
             let auth = await cdnAuthFragment(depotID: depotID, appID: appID, host: host)
             let code = requestCode == 0 ? "" : "/\(requestCode)"
             do {
-                let raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)")
+                let raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)",
+                                                  maximumBytes: Self.maximumManifestBytes)
                 let parsing = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
                     return try Self.parseManifest(raw, depotID: depotID, manifestGID: manifestGID, key: key)
@@ -566,7 +815,7 @@ final class DepotDownloader {
                                                                 key: Data) throws -> (DepotManifest, Data) {
         // Content servers deliver the manifest as a single-entry ZIP.
         try Task.checkCancellation()
-        guard raw.count <= ContentDecryptor.maximumChunkBytes * 4 else {
+        guard raw.count <= maximumManifestBytes else {
             throw SteamError.manifestFetchFailed("Manifest exceeds the supported size")
         }
         let payload = raw.starts(with: [0x50, 0x4B]) ? try unzipSingleFile(raw) : raw
@@ -724,6 +973,9 @@ final class DepotDownloader {
                 throw SteamError.chunkDownloadFailed("Bad content directory URL")
             }
             let (data, response) = try await Self.http.data(from: url)
+            guard let finalURL = response.url, Self.allowsContentURLTransition(from: url, to: finalURL) else {
+                throw SteamError.chunkDownloadFailed("Content directory redirected to an unapproved origin")
+            }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw SteamError.chunkDownloadFailed("Content directory HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             }
@@ -738,14 +990,17 @@ final class DepotDownloader {
             // and servers restricted to other apps are skipped.
             var skippedHTTP = 0, skippedOther = 0
             for server in servers {
-                let host = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
-                guard Self.usableContentHost(host) else { skippedOther += 1; continue }
+                let offeredHost = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
+                guard let host = Self.validatedContentHost(offeredHost) else { skippedOther += 1; continue }
                 switch Self.serverEligibility(server, appID: appID) {
                 case .usable: break
                 case .noHTTPS: skippedHTTP += 1; continue
                 case .other: skippedOther += 1; continue
                 }
-                let entry = "https://\(host)"
+                var components = URLComponents()
+                components.scheme = "https"
+                components.host = host
+                guard let entry = components.string else { skippedOther += 1; continue }
                 if !hosts.contains(entry) { hosts.append(entry) }
             }
             SteamLog.event("[steam-cdn] offered=\(servers.count) usable=\(hosts.count) skipped-no-https=\(skippedHTTP) skipped-other=\(skippedOther)")
@@ -760,10 +1015,62 @@ final class DepotDownloader {
     }
 
     nonisolated static func usableContentHost(_ host: String) -> Bool {
-        guard host.contains("."), !host.contains(" "), !host.contains("/"), !host.contains("*"),
-              !host.contains("lancache"), !host.contains(":") else { return false }
-        return host.hasSuffix(".steamcontent.com") || host.hasSuffix(".akamaized.net") ||
-            host.hasSuffix(".steampipe.steamcontent.com") || host.hasSuffix(".steamstatic.com")
+        validatedContentHost(host) != nil
+    }
+
+    /// Accepts only a bare DNS name and returns its canonical spelling. URL
+    /// grammar is parsed before the CDN suffix allowlist is applied, so a
+    /// trusted suffix cannot be hidden in userinfo, a path, query or fragment.
+    nonisolated static func validatedContentHost(_ value: String) -> String? {
+        guard !value.isEmpty, value.utf8.count <= 253,
+              value.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E }),
+              !value.contains("%"),
+              let components = URLComponents(string: "https://\(value)"),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil, components.port == nil,
+              components.path.isEmpty, components.query == nil, components.fragment == nil,
+              let parsedHost = components.host else { return nil }
+
+        let canonical = value.lowercased()
+        guard parsedHost.lowercased() == canonical, !canonical.contains("lancache") else { return nil }
+        let labels = canonical.utf8.split(separator: 0x2E, omittingEmptySubsequences: false)
+        guard labels.count >= 2, labels.allSatisfy({ label in
+            guard !label.isEmpty, label.count <= 63, label.first != 0x2D, label.last != 0x2D else { return false }
+            return label.allSatisfy { byte in
+                (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39) || byte == 0x2D
+            }
+        }) else { return nil }
+
+        let allowedSuffixes = ["steamcontent.com", "akamaized.net", "steamstatic.com"]
+        guard allowedSuffixes.contains(where: { canonical.hasSuffix(".\($0)") }) else { return nil }
+        return canonical
+    }
+
+    /// Production content requests may move only between approved HTTPS CDN
+    /// origins. The injected host-test provider keeps same-origin redirects.
+    nonisolated static func allowsContentURLTransition(from original: URL, to destination: URL) -> Bool {
+        guard destination.user == nil, destination.password == nil else { return false }
+        if approvedContentURL(original) {
+            return approvedContentURL(destination)
+        }
+        guard let originalOrigin = origin(of: original), let destinationOrigin = origin(of: destination) else {
+            return false
+        }
+        return originalOrigin.scheme == destinationOrigin.scheme &&
+            originalOrigin.host == destinationOrigin.host && originalOrigin.port == destinationOrigin.port
+    }
+
+    private nonisolated static func approvedContentURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host else { return false }
+        return validatedContentHost(host) != nil
+    }
+
+    private nonisolated static func origin(of url: URL) -> (scheme: String, host: String, port: Int)? {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+              scheme == "https" || scheme == "http" else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return (scheme, host, port)
     }
 
     /// Unified-service GetCDNAuthToken → "?auth=…" query fragment for this
@@ -801,6 +1108,20 @@ final class DepotDownloader {
             cdnAuthTokens[cacheKey] = ""
             return ""
         }
+    }
+}
+
+private final class ContentRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let original = task.originalRequest?.url, let destination = request.url,
+              DepotDownloader.allowsContentURLTransition(from: original, to: destination) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 

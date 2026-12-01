@@ -32,6 +32,7 @@ def main():
                    services / "Library/SteamLibraryFetcher.swift", services / "Library/SteamAppInfo.swift",
                    services / "Library/SteamFileError.swift", services / "Core/SteamCMSession.swift",
                    services / "Core/SteamMessageCodec.swift", services / "Core/SteamProtocol.swift",
+                   services / "Core/CMServerList.swift",
                    content / "DepotDownloader.swift", content / "DepotManifest.swift", content / "ContentDecryptor.swift",
                    root / "ios/SteamAuth/Proto/SteamProtoMessages.swift", root / "ios/SteamAuth/Core/SteamError.swift",
                    root / "tests/steam_host_support.swift", root / "tests/steam_selection_storage_tests.swift"]

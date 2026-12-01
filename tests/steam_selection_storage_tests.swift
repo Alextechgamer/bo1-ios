@@ -40,6 +40,43 @@ private func app(_ id: UInt32, _ depots: [BO1DepotMetadata]) -> BO1AppMetadata {
     BO1AppMetadata(id: id, name: "Synthetic app \(id)", depots: depots)
 }
 
+private func cmEndpointPolicyTests(_ checks: Checks) throws {
+    let steamServer = CMServerList.CMServer.validated(endpoint: "ext1-ord1.steamserver.net:443")
+    try checks.check(steamServer?.url.absoluteString == "wss://ext1-ord1.steamserver.net:443/cmsocket/",
+                     "Valve steamserver WebSocket endpoint remains usable")
+    let steamContent = CMServerList.CMServer.validated(endpoint: "EXT4-IAD1.STEAMCONTENT.COM:443")
+    try checks.check(steamContent?.host == "ext4-iad1.steamcontent.com",
+                     "Valve steamcontent WebSocket endpoint is canonicalized")
+
+    for endpoint in [
+        "attacker.example:443",
+        "cm.steamserver.net.attacker.example:443",
+        "steamserver.net:443",
+        "cm..steamserver.net:443",
+        "-cm.steamserver.net:443",
+        "cm.steamserver.net:80",
+        "cm.steamserver.net:27017",
+        "cm.steamserver.net::443",
+        "cm.steamserver.net@attacker.example:443",
+        "127.0.0.1:443",
+        "cm.steamserver.net.:443",
+        "Kcm.steamserver.net:443",
+        "cm.steаmserver.net:443"
+    ] {
+        try checks.check(CMServerList.CMServer.validated(endpoint: endpoint) == nil,
+                         "unauthorized CM endpoint \(endpoint)")
+    }
+
+    let poisonedCache = Data(#"[{"host":"attacker.example","port":443,"failCount":0}]"#.utf8)
+    try checks.rejects("cached unauthorized CM endpoint") {
+        _ = try JSONDecoder().decode([CMServerList.CMServer].self, from: poisonedCache)
+    }
+    let validCache = Data(#"[{"host":"ext2-fra1.steamserver.net","port":443,"failCount":1}]"#.utf8)
+    let restored = try JSONDecoder().decode([CMServerList.CMServer].self, from: validCache)
+    try checks.check(restored.first?.endpoint == "ext2-fra1.steamserver.net:443",
+                     "cached Valve CM endpoint remains usable")
+}
+
 private func selectionTests(_ checks: Checks) throws {
     try checks.check(BO1DLC.firstStrike.id == 42716, "First Strike ownership AppID")
     try checks.check(BO1DLC.escalation.id == 42718, "Escalation ownership AppID")
@@ -217,6 +254,13 @@ private func parserTests(_ checks: Checks) throws {
     try checks.rejects("oversized protobuf byte length") {
         var decoder = ProtobufDecoder(encoded.data)
         _ = try decoder.readBytes()
+    }
+    var boundedBytes = ProtobufEncoder()
+    boundedBytes.writeBytes(fieldNumber: 1, value: Data(repeating: 0, count: 4))
+    try checks.rejects("protobuf byte field above caller limit") {
+        var decoder = ProtobufDecoder(boundedBytes.data)
+        _ = try decoder.readTag()
+        _ = try decoder.readBytes(maxLength: 3)
     }
     var skip = ProtobufDecoder(Data([0x0a, 3, 0xaa, 0xbb, 0xcc, 0x10, 1]))
     let first = try skip.readTag()
@@ -477,6 +521,33 @@ private func storageTests(_ checks: Checks) async throws {
 }
 
 @MainActor private func contentTests(_ checks: Checks) async throws {
+    try checks.check(DepotDownloader.validatedContentHost("cache1-lax1.steamcontent.com") == "cache1-lax1.steamcontent.com" &&
+                     DepotDownloader.validatedContentHost("STEAMPIPE.AKAMAIZED.NET") == "steampipe.akamaized.net" &&
+                     DepotDownloader.validatedContentHost("cdn.steamstatic.com") == "cdn.steamstatic.com",
+                     "canonical Steam CDN hostnames remain usable")
+    let unsafeHosts = [
+        "attacker.example?x=.steamcontent.com", "attacker.example#x=.steamcontent.com",
+        "attacker.example@cache.steamcontent.com", "cache.steamcontent.com/path",
+        "cache.steamcontent.com:443", "cache%2Esteamcontent.com", "cache.steamcontent.com\t",
+        "cache.steamcontent.com\n", "cache..steamcontent.com", "caché.steamcontent.com"
+    ]
+    try checks.check(unsafeHosts.allSatisfy { DepotDownloader.validatedContentHost($0) == nil },
+                     "URL delimiters, escapes, controls and ambiguous DNS names are rejected")
+    let approvedContent = URL(string: "https://cache1-lax1.steamcontent.com/depot/1")!
+    let approvedRedirect = URL(string: "https://steampipe.akamaized.net/depot/1")!
+    let attackerRedirect = URL(string: "https://attacker.example/depot/1")!
+    try checks.check(DepotDownloader.allowsContentURLTransition(from: approvedContent, to: approvedRedirect) &&
+                     !DepotDownloader.allowsContentURLTransition(from: approvedContent, to: attackerRedirect) &&
+                     !DepotDownloader.allowsContentURLTransition(from: approvedContent,
+                                                                  to: URL(string: "http://cache1-lax1.steamcontent.com/depot/1")!),
+                     "content redirects stay on approved HTTPS CDN origins")
+    let fixtureOrigin = URL(string: "http://127.0.0.1:8080/depot/1")!
+    try checks.check(DepotDownloader.allowsContentURLTransition(from: fixtureOrigin,
+                                                                to: URL(string: "http://127.0.0.1:8080/chunk/1")!) &&
+                     !DepotDownloader.allowsContentURLTransition(from: fixtureOrigin,
+                                                                 to: URL(string: "http://127.0.0.1:8081/chunk/1")!),
+                     "host-test URLs retain same-origin redirects without permitting origin changes")
+
     let fm = FileManager.default
     let fixture = try InstallFixture()
     let staging = fixture.work.appendingPathComponent("download")
@@ -488,6 +559,28 @@ private func storageTests(_ checks: Checks) async throws {
                     0x25,0x71,0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d])
     let chunk = DepotManifest.ChunkEntry(sha: sha, crc: 0, offset: 0, compressedSize: 3, uncompressedSize: 3)
     let entry = DepotManifest.FileEntry(filename: "data.bin", size: 3, flags: 0, chunks: [chunk])
+    var encodedChunk = ProtobufEncoder()
+    encodedChunk.writeBytes(fieldNumber: 1, value: sha)
+    encodedChunk.writeUInt32(fieldNumber: 4, value: 3)
+    encodedChunk.writeUInt32(fieldNumber: 5, value: 3)
+    var encodedFile = ProtobufEncoder()
+    encodedFile.writeString(fieldNumber: 1, value: "data.bin")
+    encodedFile.writeUInt64(fieldNumber: 2, value: 3)
+    encodedFile.writeSubmessage(fieldNumber: 6, value: encodedChunk.data)
+    var encodedManifest = ProtobufEncoder()
+    encodedManifest.writeSubmessage(fieldNumber: 1, value: encodedFile.data)
+    let parsed = try DepotManifest.parse(depotID: 1, manifestGID: 7, data: encodedManifest.data)
+    try checks.check(parsed.files == [entry] && parsed.totalUncompressedSize == 3 && parsed.totalCompressedSize == 3,
+                     "bounded manifest parser retains an ordinary file and chunk")
+    var emptyFile = ProtobufEncoder()
+    emptyFile.writeString(fieldNumber: 1, value: "empty")
+    var emptyManifest = ProtobufEncoder()
+    for _ in 0...DepotManifest.maximumZeroByteEntryCount {
+        emptyManifest.writeSubmessage(fieldNumber: 1, value: emptyFile.data)
+    }
+    try checks.rejects("manifest empty-entry budget") {
+        _ = try DepotManifest.parse(depotID: 1, manifestGID: 8, data: emptyManifest.data)
+    }
     let manifest = DepotManifest(depotID: 1, manifestGID: 7, creationTime: 0,
                                  totalUncompressedSize: 3, totalCompressedSize: 3, files: [entry])
     let plan = DepotDownloader.DepotPlan(depotID: 1, manifestGID: 7, key: Data(repeating: 0, count: 32),
@@ -526,6 +619,22 @@ private func storageTests(_ checks: Checks) async throws {
     try checks.check(try Data(contentsOf: outside) == Data("abc".utf8), "rejected resume leaves outside bytes intact")
     try fm.removeItem(at: dataFile)
 
+    let firstEmpty = DepotManifest.FileEntry(filename: "preflight-created.bin", size: 0, flags: 0, chunks: [])
+    let escaping = DepotManifest.FileEntry(filename: "../outside.bin", size: 0, flags: 0, chunks: [])
+    let rejectedManifest = DepotManifest(depotID: 1, manifestGID: 9, creationTime: 0,
+                                         totalUncompressedSize: 0, totalCompressedSize: 0,
+                                         files: [firstEmpty, escaping])
+    let rejectedPlan = DepotDownloader.DepotPlan(depotID: 1, manifestGID: 9,
+                                                  key: Data(repeating: 0, count: 32),
+                                                  manifest: rejectedManifest, hosts: [], auth: [:],
+                                                  declaredSize: 0, health: ContentHostHealth())
+    try checks.rejects("invalid later manifest path") {
+        _ = try DepotDownloader.prepare(plans: [rejectedPlan], installURL: staging,
+                                        journalDir: journals, existingURL: nil)
+    }
+    try checks.check(!fm.fileExists(atPath: staging.appendingPathComponent("preflight-created.bin").path),
+                     "failed manifest preflight creates no earlier zero-byte file")
+
     try DepotDownloader.validateFile(entry)
     try checks.rejects("chunk beyond file bounds") {
         let bad = DepotManifest.ChunkEntry(sha: sha, crc: 0, offset: 3, compressedSize: 3, uncompressedSize: 3)
@@ -560,8 +669,10 @@ private enum BO1SteamSelectionStorageTests {
             try runCrashChild(URL(fileURLWithPath: CommandLine.arguments[2]))
         }
         let checks = Checks()
-        var phase = "selection"
+        var phase = "cm endpoint policy"
         do {
+            try cmEndpointPolicyTests(checks)
+            phase = "selection"
             try selectionTests(checks)
             phase = "parser"
             try parserTests(checks)
