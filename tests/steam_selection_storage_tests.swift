@@ -40,6 +40,43 @@ private func app(_ id: UInt32, _ depots: [BO1DepotMetadata]) -> BO1AppMetadata {
     BO1AppMetadata(id: id, name: "Synthetic app \(id)", depots: depots)
 }
 
+private func cmEndpointPolicyTests(_ checks: Checks) throws {
+    let steamServer = CMServerList.CMServer.validated(endpoint: "ext1-ord1.steamserver.net:443")
+    try checks.check(steamServer?.url.absoluteString == "wss://ext1-ord1.steamserver.net:443/cmsocket/",
+                     "Valve steamserver WebSocket endpoint remains usable")
+    let steamContent = CMServerList.CMServer.validated(endpoint: "EXT4-IAD1.STEAMCONTENT.COM:443")
+    try checks.check(steamContent?.host == "ext4-iad1.steamcontent.com",
+                     "Valve steamcontent WebSocket endpoint is canonicalized")
+
+    for endpoint in [
+        "attacker.example:443",
+        "cm.steamserver.net.attacker.example:443",
+        "steamserver.net:443",
+        "cm..steamserver.net:443",
+        "-cm.steamserver.net:443",
+        "cm.steamserver.net:80",
+        "cm.steamserver.net:27017",
+        "cm.steamserver.net::443",
+        "cm.steamserver.net@attacker.example:443",
+        "127.0.0.1:443",
+        "cm.steamserver.net.:443",
+        "Kcm.steamserver.net:443",
+        "cm.steаmserver.net:443"
+    ] {
+        try checks.check(CMServerList.CMServer.validated(endpoint: endpoint) == nil,
+                         "unauthorized CM endpoint \(endpoint)")
+    }
+
+    let poisonedCache = Data(#"[{"host":"attacker.example","port":443,"failCount":0}]"#.utf8)
+    try checks.rejects("cached unauthorized CM endpoint") {
+        _ = try JSONDecoder().decode([CMServerList.CMServer].self, from: poisonedCache)
+    }
+    let validCache = Data(#"[{"host":"ext2-fra1.steamserver.net","port":443,"failCount":1}]"#.utf8)
+    let restored = try JSONDecoder().decode([CMServerList.CMServer].self, from: validCache)
+    try checks.check(restored.first?.endpoint == "ext2-fra1.steamserver.net:443",
+                     "cached Valve CM endpoint remains usable")
+}
+
 private func selectionTests(_ checks: Checks) throws {
     try checks.check(BO1DLC.firstStrike.id == 42716, "First Strike ownership AppID")
     try checks.check(BO1DLC.escalation.id == 42718, "Escalation ownership AppID")
@@ -560,8 +597,10 @@ private enum BO1SteamSelectionStorageTests {
             try runCrashChild(URL(fileURLWithPath: CommandLine.arguments[2]))
         }
         let checks = Checks()
-        var phase = "selection"
+        var phase = "cm endpoint policy"
         do {
+            try cmEndpointPolicyTests(checks)
+            phase = "selection"
             try selectionTests(checks)
             phase = "parser"
             try parserTests(checks)

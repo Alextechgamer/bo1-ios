@@ -17,6 +17,63 @@ actor CMServerList {
         var lastAttempt: Date?
         var failCount: Int = 0
 
+        private enum CodingKeys: String, CodingKey {
+            case host, port, lastAttempt, failCount
+        }
+
+        private init(host: String, port: UInt16, lastAttempt: Date? = nil, failCount: Int = 0) {
+            self.host = host
+            self.port = port
+            self.lastAttempt = lastAttempt
+            self.failCount = failCount
+        }
+
+        /// Accept only WebSocket gateways in Valve-controlled DNS namespaces.
+        /// TLS then authenticates a Valve-authorized hostname rather than any
+        /// Web-PKI origin nominated by the CM directory response.
+        static func validated(endpoint: String) -> CMServer? {
+            let parts = endpoint.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, let port = UInt16(parts[1]) else { return nil }
+            return validated(host: String(parts[0]), port: port)
+        }
+
+        private static func validated(host: String, port: UInt16) -> CMServer? {
+            guard port == 443, host.utf8.count <= 253 else { return nil }
+
+            guard host.unicodeScalars.allSatisfy({ scalar in
+                let value = scalar.value
+                return (65...90).contains(value) || (97...122).contains(value) ||
+                    (48...57).contains(value) || value == 45 || value == 46
+            }) else { return nil }
+
+            let canonicalHost = host.lowercased()
+            let labels = canonicalHost.split(separator: ".", omittingEmptySubsequences: false)
+            guard labels.allSatisfy({ label in
+                !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-"
+            }) else { return nil }
+
+            let valveCMSuffixes = [".steamcontent.com", ".steamserver.net"]
+            guard valveCMSuffixes.contains(where: canonicalHost.hasSuffix) else { return nil }
+            return CMServer(host: canonicalHost, port: port)
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let host = try container.decode(String.self, forKey: .host)
+            let port = try container.decode(UInt16.self, forKey: .port)
+            guard let server = Self.validated(host: host, port: port) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .host, in: container, debugDescription: "Unauthorized Steam CM endpoint"
+                )
+            }
+            self.init(
+                host: server.host,
+                port: server.port,
+                lastAttempt: try container.decodeIfPresent(Date.self, forKey: .lastAttempt),
+                failCount: try container.decodeIfPresent(Int.self, forKey: .failCount) ?? 0
+            )
+        }
+
         var isHealthy: Bool { failCount < 3 }
 
         var endpoint: String { "\(host):\(port)" }
@@ -115,10 +172,7 @@ actor CMServerList {
         // Each entry has an "endpoint" field: "hostname:port"
         let servers = serverList.compactMap { entry -> CMServer? in
             guard let endpoint = entry["endpoint"] as? String else { return nil }
-            let parts = endpoint.split(separator: ":")
-            guard parts.count == 2,
-                  let port = UInt16(parts[1]) else { return nil }
-            return CMServer(host: String(parts[0]), port: port)
+            return CMServer.validated(endpoint: endpoint)
         }
 
         SteamLog.trace("Fetched \(servers.count) WebSocket CM servers")
