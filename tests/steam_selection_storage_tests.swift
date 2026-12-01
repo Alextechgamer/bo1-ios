@@ -255,6 +255,13 @@ private func parserTests(_ checks: Checks) throws {
         var decoder = ProtobufDecoder(encoded.data)
         _ = try decoder.readBytes()
     }
+    var boundedBytes = ProtobufEncoder()
+    boundedBytes.writeBytes(fieldNumber: 1, value: Data(repeating: 0, count: 4))
+    try checks.rejects("protobuf byte field above caller limit") {
+        var decoder = ProtobufDecoder(boundedBytes.data)
+        _ = try decoder.readTag()
+        _ = try decoder.readBytes(maxLength: 3)
+    }
     var skip = ProtobufDecoder(Data([0x0a, 3, 0xaa, 0xbb, 0xcc, 0x10, 1]))
     let first = try skip.readTag()
     try checks.check(first?.fieldNumber == 1, "unknown length-delimited test field")
@@ -552,6 +559,28 @@ private func storageTests(_ checks: Checks) async throws {
                     0x25,0x71,0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d])
     let chunk = DepotManifest.ChunkEntry(sha: sha, crc: 0, offset: 0, compressedSize: 3, uncompressedSize: 3)
     let entry = DepotManifest.FileEntry(filename: "data.bin", size: 3, flags: 0, chunks: [chunk])
+    var encodedChunk = ProtobufEncoder()
+    encodedChunk.writeBytes(fieldNumber: 1, value: sha)
+    encodedChunk.writeUInt32(fieldNumber: 4, value: 3)
+    encodedChunk.writeUInt32(fieldNumber: 5, value: 3)
+    var encodedFile = ProtobufEncoder()
+    encodedFile.writeString(fieldNumber: 1, value: "data.bin")
+    encodedFile.writeUInt64(fieldNumber: 2, value: 3)
+    encodedFile.writeSubmessage(fieldNumber: 6, value: encodedChunk.data)
+    var encodedManifest = ProtobufEncoder()
+    encodedManifest.writeSubmessage(fieldNumber: 1, value: encodedFile.data)
+    let parsed = try DepotManifest.parse(depotID: 1, manifestGID: 7, data: encodedManifest.data)
+    try checks.check(parsed.files == [entry] && parsed.totalUncompressedSize == 3 && parsed.totalCompressedSize == 3,
+                     "bounded manifest parser retains an ordinary file and chunk")
+    var emptyFile = ProtobufEncoder()
+    emptyFile.writeString(fieldNumber: 1, value: "empty")
+    var emptyManifest = ProtobufEncoder()
+    for _ in 0...DepotManifest.maximumZeroByteEntryCount {
+        emptyManifest.writeSubmessage(fieldNumber: 1, value: emptyFile.data)
+    }
+    try checks.rejects("manifest empty-entry budget") {
+        _ = try DepotManifest.parse(depotID: 1, manifestGID: 8, data: emptyManifest.data)
+    }
     let manifest = DepotManifest(depotID: 1, manifestGID: 7, creationTime: 0,
                                  totalUncompressedSize: 3, totalCompressedSize: 3, files: [entry])
     let plan = DepotDownloader.DepotPlan(depotID: 1, manifestGID: 7, key: Data(repeating: 0, count: 32),
@@ -589,6 +618,22 @@ private func storageTests(_ checks: Checks) async throws {
     }
     try checks.check(try Data(contentsOf: outside) == Data("abc".utf8), "rejected resume leaves outside bytes intact")
     try fm.removeItem(at: dataFile)
+
+    let firstEmpty = DepotManifest.FileEntry(filename: "preflight-created.bin", size: 0, flags: 0, chunks: [])
+    let escaping = DepotManifest.FileEntry(filename: "../outside.bin", size: 0, flags: 0, chunks: [])
+    let rejectedManifest = DepotManifest(depotID: 1, manifestGID: 9, creationTime: 0,
+                                         totalUncompressedSize: 0, totalCompressedSize: 0,
+                                         files: [firstEmpty, escaping])
+    let rejectedPlan = DepotDownloader.DepotPlan(depotID: 1, manifestGID: 9,
+                                                  key: Data(repeating: 0, count: 32),
+                                                  manifest: rejectedManifest, hosts: [], auth: [:],
+                                                  declaredSize: 0, health: ContentHostHealth())
+    try checks.rejects("invalid later manifest path") {
+        _ = try DepotDownloader.prepare(plans: [rejectedPlan], installURL: staging,
+                                        journalDir: journals, existingURL: nil)
+    }
+    try checks.check(!fm.fileExists(atPath: staging.appendingPathComponent("preflight-created.bin").path),
+                     "failed manifest preflight creates no earlier zero-byte file")
 
     try DepotDownloader.validateFile(entry)
     try checks.rejects("chunk beyond file bounds") {

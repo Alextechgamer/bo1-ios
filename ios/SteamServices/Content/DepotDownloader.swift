@@ -307,31 +307,34 @@ final class DepotDownloader {
         // A present symlink/non-directory root is never followed by the helper.
         let reuse = existingURL.flatMap { try? SteamContentFileRoot(url: $0) }
         var result = Prepared(root: root, reuse: reuse)
+        var budget = DepotManifest.ResourceBudget()
         var folded: [String: String] = [:]
         var filesByPath: [String: (path: String, file: DepotManifest.FileEntry)] = [:]
-        // Only the exact manifest's journal is consulted. Older journals are
-        // harmless and disappear after a fully completed app install.
+        var plannedPaths: [[String]] = []
+        var totalBytes: UInt64 = 0
+        var totalUncompressed: UInt64 = 0
+        var fileCount = 0
+
+        // Validate and account for every selected manifest before creating or
+        // resizing any staging entry. This pass also applies one resource
+        // budget across all depots, including manifests built by local callers.
         for plan in plans {
             try Task.checkCancellation()
-            let journalURL = journalDir.appendingPathComponent("depot_\(plan.depotID)_\(plan.manifestGID).journal")
-            let done = JournalWriter.load(journalURL)
             var paths: [String] = []
-            var existing: [Bool] = []
-            var pending: [WorkItem] = []
             paths.reserveCapacity(plan.manifest.files.count)
-            for (fileIndex, file) in plan.manifest.files.enumerated() {
+            for file in plan.manifest.files {
                 try Task.checkCancellation()
+                try budget.consume(file)
                 // Windows game files do not require Unix symbolic links.
                 if file.flags & 0x200 != 0 {
-                    paths.append(""); existing.append(false); continue
+                    paths.append(""); continue
                 }
                 guard var relative = SteamInstallFiles.safeRelativePath(file.filename, folded: &folded,
                                                                           isDirectory: file.isDirectory) else {
                     throw SteamFileError.invalid("Steam supplied a path outside the supported game-file layout.")
                 }
                 if file.isDirectory {
-                    try root.makeDirectory(relative)
-                    paths.append(""); existing.append(false); continue
+                    paths.append(relative); continue
                 }
                 try validateFile(file)
                 let foldedPath = relative.lowercased()
@@ -344,17 +347,49 @@ final class DepotDownloader {
                 } else {
                     filesByPath[foldedPath] = (relative, file)
                 }
+                paths.append(relative)
+                fileCount += 1
+                try add(file.size, to: &totalUncompressed)
+                for chunk in file.chunks {
+                    try add(UInt64(chunk.compressedSize), to: &totalBytes)
+                }
+            }
+            plannedPaths.append(paths)
+        }
+
+        result.totalBytes = totalBytes
+        result.totalUncompressed = totalUncompressed
+        result.fileCount = fileCount
+
+        // Only the exact manifest's journal is consulted. Older journals are
+        // harmless and disappear after a fully completed app install.
+        for (planIndex, plan) in plans.enumerated() {
+            try Task.checkCancellation()
+            let journalURL = journalDir.appendingPathComponent("depot_\(plan.depotID)_\(plan.manifestGID).journal")
+            let done = JournalWriter.load(journalURL)
+            var paths: [String] = []
+            var existing: [Bool] = []
+            var pending: [WorkItem] = []
+            paths.reserveCapacity(plan.manifest.files.count)
+            existing.reserveCapacity(plan.manifest.files.count)
+            for (fileIndex, file) in plan.manifest.files.enumerated() {
+                try Task.checkCancellation()
+                if file.flags & 0x200 != 0 {
+                    paths.append(""); existing.append(false); continue
+                }
+                let relative = plannedPaths[planIndex][fileIndex]
+                if file.isDirectory {
+                    try root.makeDirectory(relative)
+                    paths.append(""); existing.append(false); continue
+                }
                 let before = try sizeFile(root: root, path: relative, to: file.size)
                 let hadContent = before.st_size > 0
                 existing.append(hadContent)
                 paths.append(relative)
                 result.relativeFiles.insert(relative)
-                result.fileCount += 1
-                try add(file.size, to: &result.totalUncompressed)
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     try Task.checkCancellation()
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
-                    try add(UInt64(chunk.compressedSize), to: &result.totalBytes)
                     // A journal records completed writes, not their continued
                     // existence. Deletion, truncation or edits must not produce
                     // a false successful resume.
