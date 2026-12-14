@@ -94,6 +94,15 @@ damaged or dangling marker does not count as a completed install. The host's
 download completion callback runs only after writing has stopped, so startup
 cannot race installation work.
 
+The private download folder under Application Support is named by the game
+folder's path relative to the app container, so the recovery journal, receipt
+and staged data stay reachable if the container's absolute path changes. A
+folder from an earlier build (named by the absolute path) is adopted only when
+the match is unambiguous; otherwise it is left in place and the marker keeps
+startup blocked. The publication plan is written once before the first move,
+and a plan whose journal or receipt would exceed what recovery reads is
+refused before the game folder changes.
+
 The app enables Files sharing. Its Documents directory appears under the app's
 displayed name; the packaged diagnostics app is **BO1 Port Diagnostics**, and
 the game files are in its **game** folder. Session tokens stay in Keychain and
