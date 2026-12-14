@@ -474,6 +474,36 @@ private func storageTests(_ checks: Checks) async throws {
         try checks.check(try String(contentsOf: orphan, encoding: .utf8) == "unexplained-old-backup",
                          "orphan backup is preserved rather than attached to a new plan")
     }
+    do {
+        // R020: a plan whose recovery journal would exceed the 64 MiB read
+        // limit must stop before the marker or any game-folder change. Many
+        // long synthetic paths share one tiny staged source to stay fast.
+        let f = try InstallFixture()
+        try f.write(f.game.appendingPathComponent("keep.txt"), "user-file")
+        let segment = String(repeating: "s", count: 200)
+        let source = try f.stage([segment, segment, segment, "source.bin"].joined(separator: "/"), "tiny")
+        let directory = String(repeating: "d", count: 200)
+        let prefix = [directory, directory, directory, directory].joined(separator: "/")
+        let tail = String(repeating: "f", count: 180)
+        let files = (0..<24_000).map {
+            BO1PublishFile(relativePath: "\(prefix)/\($0)-\(tail)", source: source.source)
+        }
+        var oversizedMessage = ""
+        do {
+            try f.storage.publish(files: files, receipt: receipt("oversized-journal", files: files))
+        } catch BO1DownloadError.invalid(let message) { oversizedMessage = message }
+        try checks.check(oversizedMessage.contains("safe recovery"), "oversized recovery journal is rejected: \(oversizedMessage)")
+        try checks.check(!fm.fileExists(atPath: f.marker.path), "oversized journal fails before startup is blocked")
+        try checks.check(try fm.contentsOfDirectory(atPath: f.game.path) == ["keep.txt"],
+                         "oversized journal adds nothing to the game folder")
+        try checks.check(try f.text("keep.txt") == "user-file", "oversized journal leaves user files unchanged")
+        try checks.check(!fm.fileExists(atPath: f.work.appendingPathComponent("publish/journal.json").path),
+                         "no unreadable journal is left behind")
+        try checks.check(fm.fileExists(atPath: source.source.path) && f.storage.loadReceipt() == nil,
+                         "staged bytes remain and no install is claimed")
+        try f.storage.recover()
+        try checks.check(!fm.fileExists(atPath: f.marker.path), "a later start is not blocked")
+    }
 }
 
 @MainActor private func contentTests(_ checks: Checks) async throws {

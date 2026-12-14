@@ -33,6 +33,12 @@ final class BO1InstallStorage: @unchecked Sendable {
     private var work: Root { workRoot! }
     private let journalPath = "publish/journal.json"
     private let receiptPath = "installed.json"
+    /// Read limits. Writers enforce the same limits so recovery can always
+    /// read back what publication recorded.
+    private static let journalLimit = 64 * 1024 * 1024
+    private static let receiptLimit = 32 * 1024 * 1024
+    /// Room for the later phase/counter rewrite of an already-checked journal.
+    private static let journalHeadroom = 64
 
     private struct Entry: Codable {
         var relativePath: String
@@ -59,7 +65,7 @@ final class BO1InstallStorage: @unchecked Sendable {
 
     func loadReceipt() -> BO1InstallReceipt? {
         guard (try? openRoots()) != nil,
-              let data = try? work.read(receiptPath, limit: 32 * 1024 * 1024) else { return nil }
+              let data = try? work.read(receiptPath, limit: Self.receiptLimit) else { return nil }
         return try? JSONDecoder().decode(BO1InstallReceipt.self, from: data)
     }
 
@@ -103,10 +109,16 @@ final class BO1InstallStorage: @unchecked Sendable {
             entries.append(Entry(relativePath: relative, targetPath: target, sourcePath: sourcePath,
                 backupName: "\(entries.count)", hadOriginal: try game.exists(target), digest: digest))
         }
-        try work.makeDirectory("publish")
         var record = Journal(entries: entries, receipt: receipt)
         record.receipt.files = entries.map(\.relativePath).sorted()
-        try save(record)
+        // Fail before the marker or any move if recovery could not read the
+        // journal back, or the completed receipt could not be loaded.
+        let journal = try Self.encodeJournal(record, headroom: Self.journalHeadroom)
+        guard try JSONEncoder().encode(record.receipt).count <= Self.receiptLimit else {
+            throw Self.metadataTooLarge
+        }
+        try work.makeDirectory("publish")
+        try work.writeAtomic(journal, at: journalPath)
         do {
             try check()
             try game.writeAtomic(Data("BO1 install publication in progress\n".utf8), at: Self.markerName, replacing: false)
@@ -154,7 +166,7 @@ final class BO1InstallStorage: @unchecked Sendable {
             }
             return
         }
-        let record = try JSONDecoder().decode(Journal.self, from: work.read(journalPath, limit: 64 * 1024 * 1024))
+        let record = try JSONDecoder().decode(Journal.self, from: work.read(journalPath, limit: Self.journalLimit))
         guard record.version == 1, record.entries.count <= 500_000,
               record.phase == "applying" || record.phase == "committed" else {
             throw BO1DownloadError.invalid("The install recovery journal is not recognized.")
@@ -204,7 +216,17 @@ final class BO1InstallStorage: @unchecked Sendable {
         try game.remove(Self.markerName)
         try? work.removeTree("publish")
     }
-    private func save(_ record: Journal) throws { try work.writeAtomic(JSONEncoder().encode(record), at: journalPath) }
+    private func save(_ record: Journal) throws {
+        try work.writeAtomic(Self.encodeJournal(record, headroom: 0), at: journalPath)
+    }
+    private static func encodeJournal(_ record: Journal, headroom: Int) throws -> Data {
+        let data = try JSONEncoder().encode(record)
+        guard data.count <= journalLimit - headroom else { throw metadataTooLarge }
+        return data
+    }
+    private static var metadataTooLarge: BO1DownloadError {
+        .invalid("The selected install has too many files or file paths that are too long for safe recovery. No game files were changed. Choose fewer optional packages and retry.")
+    }
 
     private func openRoots() throws {
         if gameRoot != nil && workRoot != nil { return }
