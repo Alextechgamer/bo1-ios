@@ -33,6 +33,12 @@ final class BO1InstallStorage: @unchecked Sendable {
     private var work: Root { workRoot! }
     private let journalPath = "publish/journal.json"
     private let receiptPath = "installed.json"
+    /// Read limits. Writers enforce the same limits so recovery can always
+    /// read back what publication recorded.
+    private static let journalLimit = 64 * 1024 * 1024
+    private static let receiptLimit = 32 * 1024 * 1024
+    /// Room for the later phase/counter rewrite of an already-checked journal.
+    private static let journalHeadroom = 64
 
     private struct Entry: Codable {
         var relativePath: String
@@ -45,21 +51,53 @@ final class BO1InstallStorage: @unchecked Sendable {
     private struct Journal: Codable {
         var version = 1
         var phase = "applying"
+        /// Informational only: 0 while applying, the entry count once
+        /// committed. Recovery never reads it.
         var completed = 0
         var entries: [Entry]
         var receipt: BO1InstallReceipt
     }
 
-    init(gameDirectory: URL, workDirectory: URL) {
+    /// Work folder an earlier build named by hashing the game folder's
+    /// absolute path, which changes whenever the app container moves.
+    private struct LegacyWork {
+        let parent: URL
+        let currentName: String
+    }
+    private let legacy: LegacyWork?
+
+    convenience init(gameDirectory: URL, workDirectory: URL) {
+        self.init(gameDirectory: gameDirectory, workDirectory: workDirectory, legacy: nil)
+    }
+
+    private init(gameDirectory: URL, workDirectory: URL, legacy: LegacyWork?) {
         self.gameDirectory = Self.systemCanonicalURL(gameDirectory)
         self.workDirectory = Self.systemCanonicalURL(workDirectory)
+        self.legacy = legacy
+    }
+
+    /// Storage whose private work folder below `downloadsDirectory` is named
+    /// by the game folder's path relative to their shared app-container
+    /// ancestor, so a relocated container keeps its journal, receipt and
+    /// staged data. prepare() adopts an earlier absolute-path folder only
+    /// when that is unambiguous.
+    static func containerStorage(gameDirectory: URL, downloadsDirectory: URL) -> BO1InstallStorage {
+        let game = systemCanonicalURL(gameDirectory).pathComponents
+        let downloads = systemCanonicalURL(downloadsDirectory).pathComponents
+        let shared = zip(game, downloads).prefix(while: { $0.0 == $0.1 }).count
+        let relative = game.dropFirst(shared).joined(separator: "/")
+        let name = "container-" + sha256Hex("container-relative:" + relative)
+        return BO1InstallStorage(gameDirectory: gameDirectory,
+            workDirectory: downloadsDirectory.appendingPathComponent(name, isDirectory: true),
+            legacy: LegacyWork(parent: downloadsDirectory,
+                               currentName: sha256Hex(gameDirectory.standardizedFileURL.path)))
     }
 
     func prepare() throws { try openRoots(); try recover() }
 
     func loadReceipt() -> BO1InstallReceipt? {
         guard (try? openRoots()) != nil,
-              let data = try? work.read(receiptPath, limit: 32 * 1024 * 1024) else { return nil }
+              let data = try? work.read(receiptPath, limit: Self.receiptLimit) else { return nil }
         return try? JSONDecoder().decode(BO1InstallReceipt.self, from: data)
     }
 
@@ -103,10 +141,16 @@ final class BO1InstallStorage: @unchecked Sendable {
             entries.append(Entry(relativePath: relative, targetPath: target, sourcePath: sourcePath,
                 backupName: "\(entries.count)", hadOriginal: try game.exists(target), digest: digest))
         }
-        try work.makeDirectory("publish")
         var record = Journal(entries: entries, receipt: receipt)
         record.receipt.files = entries.map(\.relativePath).sorted()
-        try save(record)
+        // Fail before the marker or any move if recovery could not read the
+        // journal back, or the completed receipt could not be loaded.
+        let journal = try Self.encodeJournal(record, headroom: Self.journalHeadroom)
+        guard try JSONEncoder().encode(record.receipt).count <= Self.receiptLimit else {
+            throw Self.metadataTooLarge
+        }
+        try work.makeDirectory("publish")
+        try work.writeAtomic(journal, at: journalPath)
         do {
             try check()
             try game.writeAtomic(Data("BO1 install publication in progress\n".utf8), at: Self.markerName, replacing: false)
@@ -123,12 +167,14 @@ final class BO1InstallStorage: @unchecked Sendable {
                 if exists { try game.move(entry.targetPath, to: work, path: "publish/" + entry.backupName) }
                 try check()
                 try work.move(entry.sourcePath, to: game, path: entry.targetPath)
-                record.completed = index + 1
-                try save(record)
-                try afterStep?(record.completed)
+                // The plan above is written once. Recovery derives each
+                // entry's progress from its source, target and backup files,
+                // so no per-file journal rewrite is needed.
+                try afterStep?(index + 1)
             }
             try check()
             record.phase = "committed"
+            record.completed = record.entries.count
             try save(record)
             try finishCommitted(record)
         } catch {
@@ -154,21 +200,7 @@ final class BO1InstallStorage: @unchecked Sendable {
             }
             return
         }
-        let record = try JSONDecoder().decode(Journal.self, from: work.read(journalPath, limit: 64 * 1024 * 1024))
-        guard record.version == 1, record.entries.count <= 500_000,
-              record.phase == "applying" || record.phase == "committed" else {
-            throw BO1DownloadError.invalid("The install recovery journal is not recognized.")
-        }
-        for entry in record.entries {
-            _ = try Self.relative(entry.relativePath)
-            _ = try Self.relative(entry.targetPath)
-            _ = try Self.relative(entry.sourcePath)
-            guard !entry.backupName.isEmpty, entry.backupName.allSatisfy({ $0.isASCII && $0.isNumber }),
-                  entry.digest.count == 64, !entry.sourcePath.hasPrefix("publish/"), entry.sourcePath != receiptPath,
-                  entry.targetPath.caseInsensitiveCompare(Self.markerName) != .orderedSame else {
-                throw BO1DownloadError.invalid("The install recovery journal is invalid.")
-            }
-        }
+        let record = try readJournal()
         if record.phase == "committed" { try finishCommitted(record); return }
         for entry in record.entries.reversed() {
             let backup = "publish/" + entry.backupName
@@ -191,6 +223,91 @@ final class BO1InstallStorage: @unchecked Sendable {
         try? work.removeTree("publish")
     }
 
+    private func readJournal() throws -> Journal {
+        let record = try JSONDecoder().decode(Journal.self, from: work.read(journalPath, limit: Self.journalLimit))
+        guard record.version == 1, record.entries.count <= 500_000,
+              record.phase == "applying" || record.phase == "committed" else {
+            throw BO1DownloadError.invalid("The install recovery journal is not recognized.")
+        }
+        for entry in record.entries {
+            _ = try Self.relative(entry.relativePath)
+            _ = try Self.relative(entry.targetPath)
+            _ = try Self.relative(entry.sourcePath)
+            guard !entry.backupName.isEmpty, entry.backupName.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  entry.digest.count == 64, !entry.sourcePath.hasPrefix("publish/"), entry.sourcePath != receiptPath,
+                  entry.targetPath.caseInsensitiveCompare(Self.markerName) != .orderedSame else {
+                throw BO1DownloadError.invalid("The install recovery journal is invalid.")
+            }
+        }
+        return record
+    }
+
+    /// Move an earlier build's absolute-path work folder to the stable name,
+    /// only into an absent or empty stable folder, and only when unambiguous:
+    /// the folder for the current absolute path, or after a container move,
+    /// the single earlier folder with a journal whose recorded state matches
+    /// this game folder and its unfinished-install marker. Anything else is
+    /// left exactly where it was; recover() then reports the marker as before.
+    private func adoptLegacyWorkIfNeeded() {
+        guard let legacy, gameRoot == nil, workRoot == nil else { return }
+        let fm = FileManager.default
+        do {
+            if let kind = try Self.entryType(workDirectory) {
+                guard kind == .typeDirectory, try fm.contentsOfDirectory(atPath: workDirectory.path).isEmpty else { return }
+            }
+            guard try Self.entryType(legacy.parent) == .typeDirectory else { return }
+            let earlier = try fm.contentsOfDirectory(atPath: legacy.parent.path).filter { name in
+                name.utf8.count == 64 && name.allSatisfy({ $0.isASCII && $0.isHexDigit }) &&
+                    (try? Self.entryType(legacy.parent.appendingPathComponent(name))) == .typeDirectory
+            }
+            let chosen: String
+            if earlier.contains(legacy.currentName) {
+                chosen = legacy.currentName
+            } else {
+                let journal = journalPath
+                let journaled = earlier.filter { name in
+                    (try? Self.entryType(legacy.parent.appendingPathComponent(name).appendingPathComponent(journal))) == .typeRegular
+                }
+                guard journaled.count == 1 else { return }
+                let candidate = BO1InstallStorage(gameDirectory: gameDirectory,
+                    workDirectory: legacy.parent.appendingPathComponent(journaled[0], isDirectory: true))
+                guard candidate.journalMatchesGameFolder() else { return }
+                chosen = journaled[0]
+            }
+            if try Self.entryType(workDirectory) != nil { try fm.removeItem(at: workDirectory) }
+            try fm.moveItem(at: legacy.parent.appendingPathComponent(chosen, isDirectory: true), to: workDirectory)
+        } catch {
+            return
+        }
+    }
+
+    /// Read-only: true when this work folder's journal describes the game
+    /// folder as it is now, with the unfinished-install marker present.
+    private func journalMatchesGameFolder() -> Bool {
+        do {
+            try openRoots()
+            guard try work.exists(journalPath), try game.exists(Self.markerName) else { return false }
+            let record = try readJournal()
+            for entry in record.entries {
+                let hasSource = try work.exists(entry.sourcePath)
+                let hasTarget = try game.exists(entry.targetPath)
+                let hasBackup = try work.exists("publish/" + entry.backupName)
+                if hasSource {
+                    // Not published (or already rolled back): the original is
+                    // either still in place or moved aside as the backup.
+                    let consistent = hasBackup ? (entry.hadOriginal && !hasTarget) : (hasTarget == entry.hadOriginal)
+                    guard record.phase == "applying", consistent else { return false }
+                } else {
+                    guard hasTarget, hasBackup == entry.hadOriginal,
+                          try game.digest(entry.targetPath) == entry.digest else { return false }
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Remove only this completed plan's private cache after publication. Never
     /// called on cancelled work, so verified chunks remain resumable.
     func discardCompletedStaging(key: String) {
@@ -204,10 +321,21 @@ final class BO1InstallStorage: @unchecked Sendable {
         try game.remove(Self.markerName)
         try? work.removeTree("publish")
     }
-    private func save(_ record: Journal) throws { try work.writeAtomic(JSONEncoder().encode(record), at: journalPath) }
+    private func save(_ record: Journal) throws {
+        try work.writeAtomic(Self.encodeJournal(record, headroom: 0), at: journalPath)
+    }
+    private static func encodeJournal(_ record: Journal, headroom: Int) throws -> Data {
+        let data = try JSONEncoder().encode(record)
+        guard data.count <= journalLimit - headroom else { throw metadataTooLarge }
+        return data
+    }
+    private static var metadataTooLarge: BO1DownloadError {
+        .invalid("The selected install has too many files or file paths that are too long for safe recovery. No game files were changed. Choose fewer optional packages and retry.")
+    }
 
     private func openRoots() throws {
         if gameRoot != nil && workRoot != nil { return }
+        adoptLegacyWorkIfNeeded()
         guard gameDirectory.isFileURL, workDirectory.isFileURL,
               !Self.contains(gameDirectory, workDirectory), !Self.contains(workDirectory, gameDirectory) else {
             throw BO1DownloadError.invalid("The game and private download folders must be separate local folders.")
@@ -258,6 +386,18 @@ final class BO1InstallStorage: @unchecked Sendable {
         return components.joined(separator: "/")
     }
 
+    private static func entryType(_ url: URL) throws -> FileAttributeType? {
+        do {
+            // attributesOfItem does not follow a final symbolic link.
+            return try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+            return nil
+        }
+    }
+    private static func sha256Hex(_ string: String) -> String {
+        SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
     private static func contains(_ root: URL, _ candidate: URL) -> Bool {
         candidate.path.hasPrefix(root.path + "/") || candidate.path == root.path
     }
