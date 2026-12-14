@@ -487,6 +487,53 @@ private func storageTests(_ checks: Checks) async throws {
                          "orphan backup is preserved rather than attached to a new plan")
     }
     do {
+        // R094: the plan is written once; publication must not rewrite the
+        // whole journal after every file (each rewrite creates a new inode).
+        let f = try InstallFixture()
+        let files = try (0..<6).map { try f.stage("many/file\($0).bin", "content-\($0)") }
+        let journal = f.work.appendingPathComponent("publish/journal.json").path
+        var inodes: [Int] = []
+        try f.storage.publish(files: files, receipt: receipt("write-once", files: files), afterStep: { _ in
+            let inode = try fm.attributesOfItem(atPath: journal)[.systemFileNumber] as? Int
+            inodes.append(inode ?? -1)
+        })
+        try checks.check(inodes.count == files.count && !inodes.contains(-1), "every publication step saw the journal")
+        try checks.check(Set(inodes).count == 1, "journal is not rewritten after each published file")
+        try checks.check(try f.text("many/file5.bin") == "content-5" && f.storage.loadReceipt()?.planFingerprint == "write-once",
+                         "write-once journal still commits the install")
+    }
+    for boundary in 1...3 {
+        // Rollback relies on filesystem state, not a per-file counter, at
+        // every move boundary (including after the last move, before commit).
+        let f = try InstallFixture()
+        try f.write(f.game.appendingPathComponent("a.ff"), "old-a")
+        try f.write(f.game.appendingPathComponent("c.ff"), "old-c")
+        let files = [try f.stage("a.ff", "new-a"), try f.stage("b.ff", "new-b"), try f.stage("c.ff", "new-c")]
+        try checks.rejects("injected failure after file \(boundary)") {
+            try f.storage.publish(files: files, receipt: receipt("boundary", files: files), afterStep: { completed in
+                if completed == boundary { throw CheckFailure(description: "injected boundary failure") }
+            })
+        }
+        try checks.check(try f.text("a.ff") == "old-a", "boundary \(boundary) rollback restores the first original")
+        try checks.check(try f.text("c.ff") == "old-c", "boundary \(boundary) rollback leaves the last original")
+        try checks.check(!fm.fileExists(atPath: f.game.appendingPathComponent("b.ff").path) &&
+                         !fm.fileExists(atPath: f.marker.path) && f.storage.loadReceipt() == nil,
+                         "boundary \(boundary) rollback removes new files and the marker")
+        try checks.check(files.allSatisfy { fm.fileExists(atPath: $0.source.path) },
+                         "boundary \(boundary) rollback keeps staged bytes")
+    }
+    do {
+        // Fresh-process recovery after the last move but before commit.
+        let f = try InstallFixture()
+        try interruptPublication(game: f.game, work: f.work, boundary: 2, checks: checks)
+        try checks.check(try f.text("main/new.iwd") == "new-archive", "both files were exposed before interruption")
+        try f.storage.recover()
+        try checks.check(try f.text("zone/Common/common.ff") == "old-common", "late-boundary recovery restores backup")
+        try checks.check(!fm.fileExists(atPath: f.game.appendingPathComponent("main/new.iwd").path) &&
+                         !fm.fileExists(atPath: f.marker.path) && f.storage.loadReceipt() == nil,
+                         "late-boundary recovery removes the new file and the marker")
+    }
+    do {
         // R020: a plan whose recovery journal would exceed the 64 MiB read
         // limit must stop before the marker or any game-folder change. Many
         // long synthetic paths share one tiny staged source to stay fast.

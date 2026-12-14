@@ -51,6 +51,8 @@ final class BO1InstallStorage: @unchecked Sendable {
     private struct Journal: Codable {
         var version = 1
         var phase = "applying"
+        /// Informational only: 0 while applying, the entry count once
+        /// committed. Recovery never reads it.
         var completed = 0
         var entries: [Entry]
         var receipt: BO1InstallReceipt
@@ -165,12 +167,14 @@ final class BO1InstallStorage: @unchecked Sendable {
                 if exists { try game.move(entry.targetPath, to: work, path: "publish/" + entry.backupName) }
                 try check()
                 try work.move(entry.sourcePath, to: game, path: entry.targetPath)
-                record.completed = index + 1
-                try save(record)
-                try afterStep?(record.completed)
+                // The plan above is written once. Recovery derives each
+                // entry's progress from its source, target and backup files,
+                // so no per-file journal rewrite is needed.
+                try afterStep?(index + 1)
             }
             try check()
             record.phase = "committed"
+            record.completed = record.entries.count
             try save(record)
             try finishCommitted(record)
         } catch {
