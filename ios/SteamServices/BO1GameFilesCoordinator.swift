@@ -75,9 +75,10 @@ final class BO1GameFilesCoordinator: ObservableObject {
         backgrounded = UIApplication.shared.applicationState == .background
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         // Separate roots keep staging out of Files and out of the playable tree.
-        let pathKey = Self.hash(directory.standardizedFileURL.path)
-        storage = BO1InstallStorage(gameDirectory: directory,
-            workDirectory: support.appendingPathComponent("BO1SteamDownloads/\(pathKey)", isDirectory: true))
+        // The private folder is keyed by the container-relative game path, so
+        // a relocated app container keeps its recovery journal (R093).
+        storage = BO1InstallStorage.containerStorage(gameDirectory: directory,
+            downloadsDirectory: support.appendingPathComponent("BO1SteamDownloads", isDirectory: true))
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: SteamSignIn.didChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.credentialsChanged() }

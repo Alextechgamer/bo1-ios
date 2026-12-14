@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic metadata and temporary files only: no Steam login or game assets.
+import CryptoKit
 import Foundation
 import Darwin
 
@@ -290,26 +291,31 @@ private final class AccountCheck: @unchecked Sendable {
     }
 }
 
-private func runCrashChild(_ root: URL) throws -> Never {
-    let game = root.appendingPathComponent("game")
-    let work = root.appendingPathComponent("private-work")
+private func runCrashChild(game: URL, work: URL, boundary: Int) throws -> Never {
     let files = ["zone/Common/common.ff", "main/new.iwd"].map {
         BO1PublishFile(relativePath: $0, source: work.appendingPathComponent("stage").appendingPathComponent($0))
     }
     let storage = BO1InstallStorage(gameDirectory: game, workDirectory: work)
     try storage.publish(files: files, receipt: receipt("interrupted", files: files), afterStep: { completed in
-        if completed == 1 { _exit(73) }
+        if completed == boundary { _exit(73) }
     })
     throw CheckFailure(description: "crash failpoint was not reached")
 }
 
-private func crashAfterFirstFile(_ fixture: InstallFixture, checks: Checks) throws {
-    try fixture.write(fixture.game.appendingPathComponent("zone/Common/common.ff"), "old-common")
-    _ = try fixture.stage("zone/Common/common.ff", "new-common")
-    _ = try fixture.stage("main/new.iwd", "new-archive")
+private func writeText(_ url: URL, _ text: String) throws {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url)
+}
+private func readText(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
+
+/// Kill a real child process after `boundary` published files.
+private func interruptPublication(game: URL, work: URL, boundary: Int = 1, checks: Checks) throws {
+    try writeText(game.appendingPathComponent("zone/Common/common.ff"), "old-common")
+    try writeText(work.appendingPathComponent("stage/zone/Common/common.ff"), "new-common")
+    try writeText(work.appendingPathComponent("stage/main/new.iwd"), "new-archive")
     let process = Process()
     process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    process.arguments = ["--crash-mid-install", fixture.root.path]
+    process.arguments = ["--crash-mid-install", game.path, work.path, String(boundary)]
     process.standardOutput = FileHandle.nullDevice
     let errors = Pipe()
     process.standardError = errors
@@ -317,8 +323,14 @@ private func crashAfterFirstFile(_ fixture: InstallFixture, checks: Checks) thro
     process.waitUntilExit()
     let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     try checks.check(process.terminationStatus == 73, "child reached real publication failpoint: \(detail)")
-    try checks.check(FileManager.default.fileExists(atPath: fixture.marker.path), "interruption retains startup marker")
-    try checks.check(try fixture.text("zone/Common/common.ff") == "new-common", "first file was exposed before interruption")
+    let marker = game.appendingPathComponent(BO1InstallStorage.markerName)
+    try checks.check(FileManager.default.fileExists(atPath: marker.path), "interruption retains startup marker")
+    try checks.check(try readText(game.appendingPathComponent("zone/Common/common.ff")) == "new-common",
+                     "first file was exposed before interruption")
+}
+
+private func crashAfterFirstFile(_ fixture: InstallFixture, checks: Checks) throws {
+    try interruptPublication(game: fixture.game, work: fixture.work, checks: checks)
 }
 
 private func storageTests(_ checks: Checks) async throws {
@@ -506,6 +518,102 @@ private func storageTests(_ checks: Checks) async throws {
     }
 }
 
+/// R093: an app container moved as a whole (new absolute path, same
+/// contents) must keep its interrupted install recoverable.
+private func containerRelocationTests(_ checks: Checks) throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("bo1-container-test-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    func game(_ container: URL) -> URL { container.appendingPathComponent("Documents/game", isDirectory: true) }
+    func downloads(_ container: URL) -> URL {
+        container.appendingPathComponent("Library/Application Support/BO1SteamDownloads", isDirectory: true)
+    }
+    // The name earlier builds derived from the game folder's absolute path.
+    func legacyWork(_ container: URL) -> URL {
+        let name = SHA256.hash(data: Data(game(container).standardizedFileURL.path.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return downloads(container).appendingPathComponent(name, isDirectory: true)
+    }
+    func marker(_ container: URL) -> URL { game(container).appendingPathComponent(BO1InstallStorage.markerName) }
+    func interruptedContainer(_ label: String) throws -> URL {
+        let container = root.appendingPathComponent(label + "-before", isDirectory: true)
+        try writeText(game(container).appendingPathComponent("players/profile.cfg"), "user-settings")
+        try interruptPublication(game: game(container), work: legacyWork(container), checks: checks)
+        return container
+    }
+    func relocate(_ container: URL, _ label: String) throws -> URL {
+        let moved = root.appendingPathComponent("relocated/" + label, isDirectory: true)
+        try fm.createDirectory(at: moved.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: container, to: moved)
+        return moved
+    }
+
+    do {
+        let before = try interruptedContainer("moved")
+        let oldName = legacyWork(before).lastPathComponent
+        let after = try relocate(before, "moved")
+        let storage = BO1InstallStorage.containerStorage(gameDirectory: game(after), downloadsDirectory: downloads(after))
+        try storage.prepare()
+        try checks.check(try readText(game(after).appendingPathComponent("zone/Common/common.ff")) == "old-common",
+                         "relocated container recovers the original file from its journal")
+        try checks.check(!fm.fileExists(atPath: game(after).appendingPathComponent("main/new.iwd").path),
+                         "relocated recovery leaves the unpublished file absent")
+        try checks.check(try readText(game(after).appendingPathComponent("players/profile.cfg")) == "user-settings",
+                         "relocated recovery preserves unrelated user files")
+        try checks.check(!fm.fileExists(atPath: marker(after).path), "relocated recovery clears the startup marker")
+        let stage = storage.workDirectory.appendingPathComponent("stage")
+        try checks.check(try readText(stage.appendingPathComponent("zone/Common/common.ff")) == "new-common",
+                         "rolled-back staged bytes move with the adopted journal")
+        try checks.check(try readText(stage.appendingPathComponent("main/new.iwd")) == "new-archive",
+                         "unpublished staged bytes move with the adopted journal and stay resumable")
+        try checks.check(!fm.fileExists(atPath: downloads(after).appendingPathComponent(oldName).path),
+                         "earlier absolute-path folder was adopted, not copied")
+        let again = try relocate(after, "moved-again")
+        let reopened = BO1InstallStorage.containerStorage(gameDirectory: game(again), downloadsDirectory: downloads(again))
+        try checks.check(reopened.workDirectory.lastPathComponent == storage.workDirectory.lastPathComponent,
+                         "work folder name does not depend on the container's absolute path")
+        try reopened.prepare()
+        try checks.check(try readText(reopened.workDirectory.appendingPathComponent("stage/main/new.iwd")) == "new-archive",
+                         "a second move needs no migration")
+    }
+    do {
+        let container = try interruptedContainer("same-path")
+        let storage = BO1InstallStorage.containerStorage(gameDirectory: game(container), downloadsDirectory: downloads(container))
+        try storage.prepare()
+        try checks.check(try readText(game(container).appendingPathComponent("zone/Common/common.ff")) == "old-common" &&
+                         !fm.fileExists(atPath: marker(container).path),
+                         "upgrade in place adopts the folder for the current absolute path")
+        try checks.check(!fm.fileExists(atPath: legacyWork(container).path), "current absolute-path folder was adopted")
+    }
+    do {
+        let before = try interruptedContainer("ambiguous")
+        let other = downloads(before).appendingPathComponent(String(repeating: "a", count: 64), isDirectory: true)
+        try fm.copyItem(at: legacyWork(before), to: other)
+        let after = try relocate(before, "ambiguous")
+        let storage = BO1InstallStorage.containerStorage(gameDirectory: game(after), downloadsDirectory: downloads(after))
+        try checks.rejects("two earlier journals for one relocated game folder") { try storage.prepare() }
+        let journals = try fm.contentsOfDirectory(atPath: downloads(after).path).filter {
+            fm.fileExists(atPath: downloads(after).appendingPathComponent($0).appendingPathComponent("publish/journal.json").path)
+        }
+        try checks.check(journals.count == 2, "ambiguous earlier journals are both preserved")
+        try checks.check(try readText(game(after).appendingPathComponent("zone/Common/common.ff")) == "new-common" &&
+                         fm.fileExists(atPath: marker(after).path), "ambiguous recovery changes nothing and stays blocked")
+    }
+    do {
+        let before = try interruptedContainer("mismatch")
+        let oldName = legacyWork(before).lastPathComponent
+        let after = try relocate(before, "mismatch")
+        try writeText(game(after).appendingPathComponent("zone/Common/common.ff"), "external-edit")
+        let storage = BO1InstallStorage.containerStorage(gameDirectory: game(after), downloadsDirectory: downloads(after))
+        try checks.rejects("an earlier journal that does not match the game folder") { try storage.prepare() }
+        try checks.check(fm.fileExists(atPath: downloads(after).appendingPathComponent(oldName)
+                            .appendingPathComponent("publish/journal.json").path),
+                         "a mismatched earlier journal is left where it was")
+        try checks.check(try readText(game(after).appendingPathComponent("zone/Common/common.ff")) == "external-edit" &&
+                         fm.fileExists(atPath: marker(after).path), "mismatched recovery changes nothing and stays blocked")
+    }
+}
+
 @MainActor private func contentTests(_ checks: Checks) async throws {
     let fm = FileManager.default
     let fixture = try InstallFixture()
@@ -586,8 +694,10 @@ private func storageTests(_ checks: Checks) async throws {
 @main
 private enum BO1SteamSelectionStorageTests {
     static func main() async throws {
-        if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--crash-mid-install" {
-            try runCrashChild(URL(fileURLWithPath: CommandLine.arguments[2]))
+        let arguments = CommandLine.arguments
+        if arguments.count == 5 && arguments[1] == "--crash-mid-install", let boundary = Int(arguments[4]) {
+            try runCrashChild(game: URL(fileURLWithPath: arguments[2]), work: URL(fileURLWithPath: arguments[3]),
+                              boundary: boundary)
         }
         let checks = Checks()
         var phase = "selection"
@@ -597,6 +707,8 @@ private enum BO1SteamSelectionStorageTests {
             try parserTests(checks)
             phase = "storage"
             try await storageTests(checks)
+            phase = "container relocation"
+            try containerRelocationTests(checks)
             phase = "content"
             try await contentTests(checks)
         } catch {
